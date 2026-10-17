@@ -27,6 +27,54 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <receiver
+            android:name="com.example.widget.StandardCalculatorWidgetReceiver"
+            android:exported="true"
+            android:label="@string/widget_standard_calculator_name">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="com.example.widget.ACTION_STANDARD_CALCULATOR_KEY" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_standard_calculator_info" />
+        </receiver>
+
+        <receiver
+            android:name="com.example.widget.CurrencyConverterWidgetReceiver"
+            android:exported="true"
+            android:label="@string/widget_currency_converter_name">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="com.example.widget.ACTION_CURRENCY_KEY" />
+                <action android:name="com.example.widget.ACTION_CURRENCY_SWAP" />
+                <action android:name="com.example.widget.ACTION_CYCLE_FROM" />
+                <action android:name="com.example.widget.ACTION_CYCLE_TO" />
+                <action android:name="com.example.widget.ACTION_REFRESH_RATES" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_currency_converter_info" />
+        </receiver>
+
+        <receiver
+            android:name="com.example.widget.GoldChartWidgetReceiver"
+            android:exported="true"
+            android:label="@string/widget_gold_chart_name">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="com.example.widget.ACTION_CYCLE_GOLD_CURRENCY" />
+                <action android:name="com.example.widget.ACTION_CYCLE_GOLD_KARAT" />
+                <action android:name="com.example.widget.ACTION_GOLD_PLUS" />
+                <action android:name="com.example.widget.ACTION_GOLD_MINUS" />
+                <action android:name="com.example.widget.ACTION_CYCLE_GOLD_PERIOD" />
+                <action android:name="com.example.widget.ACTION_REFRESH_GOLD" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_gold_chart_info" />
+        </receiver>
     </application>
 
 </manifest>

@@ -1,6 +1,9 @@
 package com.example.ui
 
 import android.app.Application
+import android.appwidget.AppWidgetManager
+import android.content.ComponentName
+import android.content.Context
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -9,6 +12,8 @@ import com.example.data.CalculatorDatabase
 import com.example.data.HistoryEntity
 import com.example.data.HistoryRepository
 import com.example.math.ExpressionEvaluator
+import com.example.widget.CurrencyConverterWidgetReceiver
+import com.example.widget.GoldChartWidgetReceiver
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -97,7 +102,9 @@ class CalculatorViewModel(application: Application) : AndroidViewModel(applicati
                     }
                 }
                 CalculatorTab.GOLD -> {
-                    // Handled inside the Gold screen UI
+                    if (key in listOf("0", "1", "2", "3", "4", "5", "6", "7", "8", "9", ".", "DEL", "AC")) {
+                        onGoldNumpadKey(key)
+                    }
                 }
                 CalculatorTab.HISTORY -> {
                     // Ignore keypad keys in history
@@ -156,14 +163,16 @@ class CalculatorViewModel(application: Application) : AndroidViewModel(applicati
 
     // --- Currency Converter States ---
     private val currencyPrefs = application.getSharedPreferences("currency_prefs", android.content.Context.MODE_PRIVATE)
+    private val goldPrefs = application.getSharedPreferences("gold_prefs", android.content.Context.MODE_PRIVATE)
+    private val widgetGoldPrefs = application.getSharedPreferences("xancalc_gold_widget_prefs", android.content.Context.MODE_PRIVATE)
 
     private val _currencyInput = MutableStateFlow("1")
     val currencyInput: StateFlow<String> = _currencyInput.asStateFlow()
 
-    private val _fromCurrency = MutableStateFlow("SGD")
+    private val _fromCurrency = MutableStateFlow(currencyPrefs.getString("last_from_currency", "SGD") ?: "SGD")
     val fromCurrency: StateFlow<String> = _fromCurrency.asStateFlow()
 
-    private val _toCurrency = MutableStateFlow("MYR")
+    private val _toCurrency = MutableStateFlow(currencyPrefs.getString("last_to_currency", "MYR") ?: "MYR")
     val toCurrency: StateFlow<String> = _toCurrency.asStateFlow()
 
     private val _currencyOutput = MutableStateFlow("0")
@@ -175,8 +184,25 @@ class CalculatorViewModel(application: Application) : AndroidViewModel(applicati
     private val _lastRatesUpdate = MutableStateFlow("Tap refresh to load live rates")
     val lastRatesUpdate: StateFlow<String> = _lastRatesUpdate.asStateFlow()
 
-    private val _goldPriceUSD = MutableStateFlow(78.15)
+    private val _goldPriceUSD = MutableStateFlow(widgetGoldPrefs.getFloat("spot_gold_usd", 134.425f).toDouble())
     val goldPriceUSD: StateFlow<Double> = _goldPriceUSD.asStateFlow()
+
+    private val goldWidgetPrefsListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { prefs, key ->
+        if (key == "spot_gold_usd") {
+            val spot = prefs.getFloat("spot_gold_usd", 0f).toDouble()
+            if (spot > 0 && Math.abs(spot - _goldPriceUSD.value) > 0.001) {
+                _goldPriceUSD.value = spot
+            }
+        } else if (key?.startsWith("rate_") == true) {
+            val code = key.removePrefix("rate_")
+            val r = prefs.getFloat(key, 0f).toDouble()
+            if (r > 0) {
+                val current = _currencyRates.value.toMutableMap()
+                current[code] = r
+                _currencyRates.value = current
+            }
+        }
+    }
 
     // Real historical gold prices (USD per troy ounce), fetched from FreeGoldAPI.com.
     // Source blends Yahoo Finance daily futures (2025-present) with World Bank monthly
@@ -189,10 +215,67 @@ class CalculatorViewModel(application: Application) : AndroidViewModel(applicati
     private val _goldHistoryStatus = MutableStateFlow("Not loaded yet")
     val goldHistoryStatus: StateFlow<String> = _goldHistoryStatus.asStateFlow()
 
+    // --- Gold State Hoisted for PiP & Screens ---
+    private val _goldWeightInput = MutableStateFlow("1")
+    val goldWeightInput: StateFlow<String> = _goldWeightInput.asStateFlow()
+
+    private val _selectedGoldCurrency = MutableStateFlow(goldPrefs.getString("last_gold_currency", "MYR") ?: "MYR")
+    val selectedGoldCurrency: StateFlow<String> = _selectedGoldCurrency.asStateFlow()
+
+    private val _selectedGoldKaratIndex = MutableStateFlow(0) // 0: 24K, 1: 22K, 2: 18K, 3: 14K
+    val selectedGoldKaratIndex: StateFlow<Int> = _selectedGoldKaratIndex.asStateFlow()
+
+    fun setGoldWeightInput(input: String) {
+        _goldWeightInput.value = input
+    }
+
+    fun setSelectedGoldCurrency(currency: String) {
+        _selectedGoldCurrency.value = currency
+        goldPrefs.edit().putString("last_gold_currency", currency).apply()
+        try {
+            val app = getApplication<Application>()
+            val widgetPrefs = app.getSharedPreferences("xancalc_gold_widget_prefs", Context.MODE_PRIVATE)
+            widgetPrefs.edit().putString("last_gold_currency", currency).apply()
+        } catch (e: Throwable) {}
+    }
+
+    fun setSelectedGoldKaratIndex(index: Int) {
+        _selectedGoldKaratIndex.value = index.coerceIn(0, 3)
+    }
+
+    fun onGoldNumpadKey(key: String) {
+        val current = _goldWeightInput.value
+        when (key) {
+            "⌫", "DEL" -> {
+                if (current.isNotEmpty()) {
+                    _goldWeightInput.value = current.dropLast(1)
+                }
+            }
+            "." -> {
+                if (!current.contains(".")) {
+                    _goldWeightInput.value = if (current.isEmpty()) "0." else "$current."
+                }
+            }
+            "AC" -> {
+                _goldWeightInput.value = "0"
+            }
+            else -> {
+                if (key.length == 1 && key[0].isDigit()) {
+                    if (current == "0") {
+                        _goldWeightInput.value = key
+                    } else if (current.length < 8) {
+                        _goldWeightInput.value = current + key
+                    }
+                }
+            }
+        }
+    }
+
     private val _currencyRates = MutableStateFlow(
         ALL_CURRENCIES.keys.associateWith { code ->
             when (code) {
                 "USD" -> 1.0
+                "MYR" -> 4.0815
                 "EUR" -> 0.92
                 "GBP" -> 0.78
                 "JPY" -> 155.0
@@ -232,6 +315,23 @@ class CalculatorViewModel(application: Application) : AndroidViewModel(applicati
             }
         }
         
+        // Load latest cached widget prefs on startup
+        try {
+            val savedSpot = widgetGoldPrefs.getFloat("spot_gold_usd", 0f).toDouble()
+            if (savedSpot > 0) {
+                _goldPriceUSD.value = savedSpot
+            }
+            val loadedRates = _currencyRates.value.toMutableMap()
+            for (code in ALL_CURRENCIES.keys) {
+                val r = widgetGoldPrefs.getFloat("rate_$code", 0f).toDouble()
+                if (r > 0) {
+                    loadedRates[code] = r
+                }
+            }
+            _currencyRates.value = loadedRates
+            widgetGoldPrefs.registerOnSharedPreferenceChangeListener(goldWidgetPrefsListener)
+        } catch (t: Throwable) {}
+
         // Initialize currency conversion & fetch rates
         performCurrencyConversion()
         refreshCurrencyRates()
@@ -748,11 +848,13 @@ class CalculatorViewModel(application: Application) : AndroidViewModel(applicati
 
     fun setFromCurrency(code: String) {
         _fromCurrency.value = code
+        persistCurrencySettings()
         performCurrencyConversion()
     }
 
     fun setToCurrency(code: String) {
         _toCurrency.value = code
+        persistCurrencySettings()
         performCurrencyConversion()
     }
 
@@ -760,7 +862,25 @@ class CalculatorViewModel(application: Application) : AndroidViewModel(applicati
         val temp = _fromCurrency.value
         _fromCurrency.value = _toCurrency.value
         _toCurrency.value = temp
+        persistCurrencySettings()
         performCurrencyConversion()
+    }
+
+    private fun persistCurrencySettings() {
+        val from = _fromCurrency.value
+        val to = _toCurrency.value
+        currencyPrefs.edit()
+            .putString("last_from_currency", from)
+            .putString("last_to_currency", to)
+            .apply()
+        try {
+            val app = getApplication<Application>()
+            val widgetPrefs = app.getSharedPreferences("xancalc_currency_widget_prefs", Context.MODE_PRIVATE)
+            widgetPrefs.edit()
+                .putString("last_from_currency", from)
+                .putString("last_to_currency", to)
+                .apply()
+        } catch (e: Throwable) {}
     }
 
     fun performCurrencyConversion() {
@@ -778,7 +898,7 @@ class CalculatorViewModel(application: Application) : AndroidViewModel(applicati
         _currencyOutput.value = formatCurrencyResult(convertedValue)
     }
 
-    private fun formatCurrencyResult(value: Double): String {
+    fun formatCurrencyResult(value: Double): String {
         if (value.isNaN() || value.isInfinite()) return "0"
         val rawStr = if (value % 1.0 == 0.0) {
             String.format(java.util.Locale.US, "%.0f", value)
@@ -845,6 +965,21 @@ class CalculatorViewModel(application: Application) : AndroidViewModel(applicati
                     val formatter = java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault())
                     val timeStr = formatter.format(java.util.Date())
                     _lastRatesUpdate.value = "Live rates updated at $timeStr"
+
+                    // Sync rates to widgets
+                    try {
+                        val app = getApplication<Application>()
+                        val currPrefs = app.getSharedPreferences("xancalc_currency_widget_prefs", Context.MODE_PRIVATE)
+                        val goldPrefs = app.getSharedPreferences("xancalc_gold_widget_prefs", Context.MODE_PRIVATE)
+                        val currEdit = currPrefs.edit()
+                        val goldEdit = goldPrefs.edit()
+                        for ((code, r) in newRates) {
+                            currEdit.putFloat("rate_$code", r.toFloat())
+                            goldEdit.putFloat("rate_$code", r.toFloat())
+                        }
+                        currEdit.apply()
+                        goldEdit.apply()
+                    } catch (e: Throwable) {}
                 } else {
                     _lastRatesUpdate.value = "Failed to fetch live rates (HTTP $code)"
                 }
@@ -861,19 +996,18 @@ class CalculatorViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    // Fetches REAL historical gold prices (no key required, no fabricated multipliers).
-    // Source: https://freegoldapi.com - blends Yahoo Finance daily gold futures (GC=F,
-    // 2025-present) with World Bank monthly data (1960-2024) and MeasuringWorth annual
-    // data for older years. Every record is attributed to a real public source.
+    // Fetches REAL historical gold prices.
+    // Tries Yahoo Finance primary and CoinGecko PAX Gold daily history fallback.
     private fun fetchGoldHistory() {
         if (_goldHistory.value.isNotEmpty()) return
 
+        // 1. Primary: Yahoo Finance API
         try {
             val url = java.net.URL("https://query1.finance.yahoo.com/v8/finance/chart/GC=F?range=6y&interval=1d")
             val connection = url.openConnection() as java.net.HttpURLConnection
-            connection.connectTimeout = 8000
-            connection.readTimeout = 10000
-            connection.setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+            connection.connectTimeout = 5000
+            connection.readTimeout = 6000
+            connection.setRequestProperty("User-Agent", "Mozilla/5.0")
             if (connection.responseCode == 200) {
                 val text = connection.inputStream.bufferedReader().use { it.readText() }
                 val json = org.json.JSONObject(text)
@@ -888,10 +1022,6 @@ class CalculatorViewModel(application: Application) : AndroidViewModel(applicati
                         val quoteObj = quoteArray.getJSONObject(0)
                         val closeArray = quoteObj.getJSONArray("close")
 
-                        val calendar = java.util.Calendar.getInstance()
-                        calendar.add(java.util.Calendar.YEAR, -6)
-                        val cutoff = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(calendar.time)
-
                         val recent = mutableListOf<GoldHistoryPoint>()
                         val len = timestampArray.length()
                         val sdf = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
@@ -902,68 +1032,141 @@ class CalculatorViewModel(application: Application) : AndroidViewModel(applicati
                                 val price = closeArray.optDouble(i, -1.0)
                                 if (price > 0.0 && !price.isNaN() && !price.isInfinite()) {
                                     val dateStr = sdf.format(java.util.Date(ts * 1000))
-                                    if (dateStr >= cutoff) {
-                                        recent.add(GoldHistoryPoint(dateStr, price))
-                                    }
+                                    recent.add(GoldHistoryPoint(dateStr, price))
                                 }
                             }
                         }
 
-                        _goldHistory.value = recent.sortedBy { it.date }
-                        _goldHistoryStatus.value = "Real data loaded (${recent.size} records)"
+                        if (recent.isNotEmpty()) {
+                            _goldHistory.value = recent.sortedBy { it.date }
+                            _goldHistoryStatus.value = "Real data loaded (${recent.size} records)"
+                            return
+                        }
                     }
                 }
             }
-        } catch (e: Throwable) {
-            _goldHistoryStatus.value = "History fallback active (live price only)"
-            _goldHistory.value = emptyList()
-        }
-    }
+        } catch (e: Throwable) {}
 
-    private fun fetchSpotGoldPrice() {
-        _goldPriceUSD.value = 133.5 // temporary safe fallback (real ~USD/gram)
-
-        // Primary: Yahoo Finance API
+        // 2. Fallback: CoinGecko PAX Gold daily market chart
         try {
-            val url = java.net.URL("https://query1.finance.yahoo.com/v8/finance/chart/GC=F?range=1d&interval=1d")
+            val url = java.net.URL("https://api.coingecko.com/api/v3/coins/pax-gold/market_chart?vs_currency=usd&days=365&interval=daily")
             val connection = url.openConnection() as java.net.HttpURLConnection
-            connection.connectTimeout = 5000
-            connection.readTimeout = 5000
-            connection.setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+            connection.connectTimeout = 6000
+            connection.readTimeout = 6000
+            connection.setRequestProperty("User-Agent", "Mozilla/5.0")
             if (connection.responseCode == 200) {
                 val text = connection.inputStream.bufferedReader().use { it.readText() }
                 val json = org.json.JSONObject(text)
-                val chart = json.getJSONObject("chart")
-                val result = chart.getJSONArray("result")
-                if (result.length() > 0) {
-                    val firstResult = result.getJSONObject(0)
-                    val meta = firstResult.getJSONObject("meta")
-                    val regularMarketPrice = meta.optDouble("regularMarketPrice", -1.0)
-                    if (regularMarketPrice > 1000.0) {  // per oz
-                        _goldPriceUSD.value = regularMarketPrice / 31.1034768
+                val pricesArr = json.optJSONArray("prices")
+                if (pricesArr != null && pricesArr.length() > 0) {
+                    val recent = mutableListOf<GoldHistoryPoint>()
+                    val sdf = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
+                    val dailyGrams = mutableListOf<String>()
+
+                    for (i in 0 until pricesArr.length()) {
+                        val pair = pricesArr.optJSONArray(i)
+                        if (pair != null && pair.length() >= 2) {
+                            val ts = pair.optLong(0, -1L)
+                            val priceOz = pair.optDouble(1, -1.0)
+                            if (ts > 0 && priceOz > 500.0) {
+                                val dateStr = sdf.format(java.util.Date(ts))
+                                recent.add(GoldHistoryPoint(dateStr, priceOz))
+                                dailyGrams.add(String.format(Locale.US, "%.2f", priceOz / 31.1034768))
+                            }
+                        }
+                    }
+
+                    if (recent.isNotEmpty()) {
+                        _goldHistory.value = recent.sortedBy { it.date }
+                        _goldHistoryStatus.value = "Real data loaded (${recent.size} records)"
+
+                        // Sync to widget prefs
+                        try {
+                            val app = getApplication<Application>()
+                            val goldPrefs = app.getSharedPreferences("xancalc_gold_widget_prefs", Context.MODE_PRIVATE)
+                            goldPrefs.edit().putString("gold_history_daily_usd", dailyGrams.joinToString(",")).apply()
+                        } catch (t: Throwable) {}
                         return
                     }
                 }
             }
         } catch (e: Throwable) {}
 
-        // Fallback: CoinGecko Pax Gold
+        _goldHistoryStatus.value = "Live spot active"
+    }
+
+    private fun fetchSpotGoldPrice() {
+        var spotPriceUsd: Double? = null
+
+        // Primary: Yahoo Finance API (COMEX GC=F Spot Gold Futures - benchmark)
         try {
-            val url = java.net.URL("https://api.coingecko.com/api/v3/simple/price?ids=pax-gold&vs_currencies=usd")
+            val url = java.net.URL("https://query1.finance.yahoo.com/v8/finance/chart/GC=F?range=1d&interval=1d")
             val connection = url.openConnection() as java.net.HttpURLConnection
-            connection.connectTimeout = 5000
-            connection.readTimeout = 5000
+            connection.connectTimeout = 6000
+            connection.readTimeout = 6000
+            connection.setRequestProperty("User-Agent", "Mozilla/5.0")
             if (connection.responseCode == 200) {
                 val text = connection.inputStream.bufferedReader().use { it.readText() }
-                val priceRegex = """"usd"\s*:\s*([0-9.]+)""".toRegex()
-                val match = priceRegex.find(text)
-                val priceOz = match?.groupValues?.get(1)?.toDoubleOrNull()
-                if (priceOz != null && priceOz > 1000) {
-                    _goldPriceUSD.value = priceOz / 31.1034768
-                    return
+                val json = org.json.JSONObject(text)
+                val chart = json.optJSONObject("chart")
+                val result = chart?.optJSONArray("result")
+                if (result != null && result.length() > 0) {
+                    val firstResult = result.optJSONObject(0)
+                    val meta = firstResult?.optJSONObject("meta")
+                    val regularMarketPrice = meta?.optDouble("regularMarketPrice", -1.0) ?: -1.0
+                    if (regularMarketPrice > 1000.0) {  // per oz
+                        spotPriceUsd = regularMarketPrice / 31.1034768
+                    }
                 }
             }
         } catch (e: Throwable) {}
+
+        // Fallback: CoinGecko Pax Gold
+        if (spotPriceUsd == null) {
+            try {
+                val url = java.net.URL("https://api.coingecko.com/api/v3/simple/price?ids=pax-gold&vs_currencies=usd")
+                val connection = url.openConnection() as java.net.HttpURLConnection
+                connection.connectTimeout = 6000
+                connection.readTimeout = 6000
+                connection.setRequestProperty("User-Agent", "Mozilla/5.0")
+                if (connection.responseCode == 200) {
+                    val text = connection.inputStream.bufferedReader().use { it.readText() }
+                    val json = org.json.JSONObject(text)
+                    val pax = json.optJSONObject("pax-gold")
+                    val usdOz = pax?.optDouble("usd", -1.0) ?: -1.0
+                    if (usdOz > 1000.0) {
+                        spotPriceUsd = usdOz / 31.1034768
+                    }
+                }
+            } catch (e: Throwable) {}
+        }
+
+        if (spotPriceUsd != null) {
+            _goldPriceUSD.value = spotPriceUsd
+            saveGoldSpotToWidgets(spotPriceUsd)
+        } else {
+            saveGoldSpotToWidgets(_goldPriceUSD.value)
+        }
+    }
+
+    private fun saveGoldSpotToWidgets(perGram: Double) {
+        try {
+            val app = getApplication<Application>()
+            val goldPrefs = app.getSharedPreferences("xancalc_gold_widget_prefs", Context.MODE_PRIVATE)
+            goldPrefs.edit().putFloat("spot_gold_usd", perGram.toFloat()).apply()
+            val mgr = AppWidgetManager.getInstance(app)
+            val ids = mgr.getAppWidgetIds(ComponentName(app, GoldChartWidgetReceiver::class.java))
+            for (id in ids) {
+                GoldChartWidgetReceiver.updateWidget(app, mgr, id)
+            }
+        } catch (e: Throwable) {}
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        try {
+            widgetGoldPrefs.unregisterOnSharedPreferenceChangeListener(goldWidgetPrefsListener)
+        } catch (t: Throwable) {}
     }
 
     // --- History Functions ---
@@ -1019,6 +1222,7 @@ class CalculatorViewModel(application: Application) : AndroidViewModel(applicati
             if (partsTo.size >= 2) {
                 _toCurrency.value = partsTo[1]
             }
+            persistCurrencySettings()
             performCurrencyConversion()
             _selectedTab.value = CalculatorTab.CURRENCY
             refreshCurrencyRates()

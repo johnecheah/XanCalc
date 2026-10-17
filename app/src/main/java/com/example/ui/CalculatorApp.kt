@@ -310,9 +310,12 @@ fun CalculatorApp(viewModel: CalculatorViewModel) {
                                 onClick = {
                                     try {
                                         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                                            val params = android.app.PictureInPictureParams.Builder().build()
+                                            val params = android.app.PictureInPictureParams.Builder()
+                                                .setAspectRatio(android.util.Rational(16, 10))
+                                                .build()
                                             activity?.enterPictureInPictureMode(params)
                                         } else if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N) {
+                                            @Suppress("DEPRECATION")
                                             activity?.enterPictureInPictureMode()
                                         }
                                     } catch (e: Exception) {
@@ -335,11 +338,9 @@ fun CalculatorApp(viewModel: CalculatorViewModel) {
                 }
 
                 if (isInPip) {
-                    PipCalculatorScreen(
-                        expression = expression,
-                        previewResult = previewResult,
-                        errorMessage = errorMessage,
-                        previousCalculation = previousCalculation
+                    PipScreen(
+                        selectedTab = selectedTab,
+                        viewModel = viewModel
                     )
                 } else {
                     when (selectedTab) {
@@ -2317,6 +2318,340 @@ fun HistoryRow(
     }
 }
 
+data class PipResultQuad(
+    val topText: String,
+    val mainResultText: String,
+    val subtitleText: String,
+    val textToCopy: String
+)
+
+@Composable
+fun PipScreen(
+    selectedTab: CalculatorTab,
+    viewModel: CalculatorViewModel
+) {
+    val clipboardManager = LocalClipboardManager.current
+    var copiedFeedback by remember { mutableStateOf(false) }
+
+    LaunchedEffect(copiedFeedback) {
+        if (copiedFeedback) {
+            kotlinx.coroutines.delay(1200)
+            copiedFeedback = false
+        }
+    }
+
+    // Calculator states
+    val expression by viewModel.expression.collectAsStateWithLifecycle()
+    val previewResult by viewModel.previewResult.collectAsStateWithLifecycle()
+    val errorMessage by viewModel.errorMessage.collectAsStateWithLifecycle()
+    val isRadians by viewModel.isRadians.collectAsStateWithLifecycle()
+    val previousCalculation by viewModel.previousCalculation.collectAsStateWithLifecycle()
+
+    // Converter states
+    val converterInput by viewModel.converterInput.collectAsStateWithLifecycle()
+    val fromUnitName by viewModel.fromUnitName.collectAsStateWithLifecycle()
+    val toUnitName by viewModel.toUnitName.collectAsStateWithLifecycle()
+    val converterOutput by viewModel.converterOutput.collectAsStateWithLifecycle()
+    val selectedCategory by viewModel.selectedCategory.collectAsStateWithLifecycle()
+
+    // Currency states
+    val currencyInput by viewModel.currencyInput.collectAsStateWithLifecycle()
+    val fromCurrency by viewModel.fromCurrency.collectAsStateWithLifecycle()
+    val toCurrency by viewModel.toCurrency.collectAsStateWithLifecycle()
+    val currencyOutput by viewModel.currencyOutput.collectAsStateWithLifecycle()
+    val currencyRates by viewModel.currencyRates.collectAsStateWithLifecycle()
+
+    // Gold states
+    val goldWeightInput by viewModel.goldWeightInput.collectAsStateWithLifecycle()
+    val selectedGoldCurrency by viewModel.selectedGoldCurrency.collectAsStateWithLifecycle()
+    val selectedGoldKaratIndex by viewModel.selectedGoldKaratIndex.collectAsStateWithLifecycle()
+    val spotGoldUSDPerGram by viewModel.goldPriceUSD.collectAsStateWithLifecycle()
+
+    // History state
+    val historyItems by viewModel.historyState.collectAsStateWithLifecycle()
+
+    // Tab visual info
+    val (tabTitle, tabIcon, tabColor) = when (selectedTab) {
+        CalculatorTab.STANDARD -> Triple("CALCULATOR", Icons.Default.Calculate, PrimaryOrange)
+        CalculatorTab.SCIENTIFIC -> Triple("SCIENTIFIC", Icons.Default.Science, ScientificCyan)
+        CalculatorTab.CONVERTER -> Triple("CONVERTER", Icons.Default.SwapCalls, Color(0xFF9D4EDD))
+        CalculatorTab.CURRENCY -> Triple("CURRENCY", Icons.Default.CurrencyExchange, Color(0xFF06D6A0))
+        CalculatorTab.GOLD -> Triple("GOLD PRICE", Icons.Default.ShowChart, Color(0xFFFFD700))
+        CalculatorTab.HISTORY -> Triple("HISTORY", Icons.Default.History, Color(0xFFFF9E22))
+    }
+
+    // Dynamic result based on currently open tab
+    val resultQuad = when (selectedTab) {
+        CalculatorTab.STANDARD -> {
+            val top = if (previousCalculation.isNotEmpty()) previousCalculation else expression.ifEmpty { "0" }
+            val main = when {
+                !errorMessage.isNullOrEmpty() -> errorMessage!!
+                previousCalculation.isNotEmpty() -> expression.ifEmpty { "0" }
+                previewResult.isNotEmpty() -> previewResult
+                else -> expression.ifEmpty { "0" }
+            }
+            val sub = "Standard Calculation"
+            PipResultQuad(top, main, sub, main)
+        }
+        CalculatorTab.SCIENTIFIC -> {
+            val top = if (previousCalculation.isNotEmpty()) previousCalculation else expression.ifEmpty { "0" }
+            val main = when {
+                !errorMessage.isNullOrEmpty() -> errorMessage!!
+                previousCalculation.isNotEmpty() -> expression.ifEmpty { "0" }
+                previewResult.isNotEmpty() -> previewResult
+                else -> expression.ifEmpty { "0" }
+            }
+            val sub = if (isRadians) "Angle: Radians (RAD)" else "Angle: Degrees (DEG)"
+            PipResultQuad(top, main, sub, main)
+        }
+        CalculatorTab.CONVERTER -> {
+            val top = "${converterInput.ifEmpty { "0" }} $fromUnitName"
+            val main = "${converterOutput.ifEmpty { "0" }} $toUnitName"
+            val sub = "${selectedCategory.label} Conversion"
+            val toCopy = "${converterOutput.ifEmpty { "0" }} $toUnitName"
+            PipResultQuad(top, main, sub, toCopy)
+        }
+        CalculatorTab.CURRENCY -> {
+            val top = "${currencyInput.ifEmpty { "0" }} $fromCurrency"
+            val main = "${currencyOutput.ifEmpty { "0" }} $toCurrency"
+            val fromRate = currencyRates[fromCurrency] ?: 1.0
+            val toRate = currencyRates[toCurrency] ?: 1.0
+            val exchangeRate = if (fromRate > 0) toRate / fromRate else 1.0
+            val sub = "1 $fromCurrency ≈ ${String.format(java.util.Locale.US, "%.4f", exchangeRate)} $toCurrency"
+            val toCopy = "${currencyOutput.ifEmpty { "0" }} $toCurrency"
+            PipResultQuad(top, main, sub, toCopy)
+        }
+        CalculatorTab.GOLD -> {
+            val karats = listOf("24K (99.9%)", "22K (91.6%)", "18K (75.0%)", "14K (58.5%)")
+            val karatPurities = listOf(1.0, 0.916, 0.75, 0.585)
+            val karatIdx = selectedGoldKaratIndex.coerceIn(0, 3)
+            val karatName = karats[karatIdx]
+            val activePurity = karatPurities[karatIdx]
+
+            val selectedRate = currencyRates[selectedGoldCurrency] ?: when (selectedGoldCurrency) {
+                "USD" -> 1.0
+                "MYR" -> 4.72
+                "EUR" -> 0.92
+                "GBP" -> 0.78
+                "JPY" -> 155.0
+                "CAD" -> 1.36
+                "AUD" -> 1.50
+                "SGD" -> 1.35
+                "CNY" -> 7.25
+                "INR" -> 83.5
+                else -> 1.0
+            }
+            val price24K = spotGoldUSDPerGram * selectedRate
+            val inputWeight = goldWeightInput.toDoubleOrNull() ?: 1.0
+            val calculatedValueCurrency = inputWeight * price24K * activePurity
+
+            val symbol = getCurrencySymbol(selectedGoldCurrency)
+            val formattedTotal = viewModel.formatCurrencyResult(calculatedValueCurrency)
+            val formattedSpot = viewModel.formatCurrencyResult(price24K)
+
+            val weightStr = if (goldWeightInput.isEmpty()) "1" else goldWeightInput
+            val top = "$weightStr g • $karatName"
+            val main = "$symbol$formattedTotal"
+            val sub = "24K Spot: $symbol$formattedSpot/g ($selectedGoldCurrency)"
+            val toCopy = "$symbol$formattedTotal ($weightStr g $karatName)"
+            PipResultQuad(top, main, sub, toCopy)
+        }
+        CalculatorTab.HISTORY -> {
+            if (historyItems.isNotEmpty()) {
+                val latest = historyItems.first()
+                val top = "${latest.expression} ="
+                val main = latest.result
+                val sub = "Latest Log (${latest.type})"
+                PipResultQuad(top, main, sub, latest.result)
+            } else {
+                PipResultQuad("Calculation History", "No Logs", "Calculations will appear here", "No Logs")
+            }
+        }
+    }
+
+    val allTabs = remember { CalculatorTab.values() }
+    val currentTabIndex = allTabs.indexOf(selectedTab)
+
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFF0D0F18))
+            .border(1.dp, tabColor.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
+            .clip(RoundedCornerShape(12.dp))
+            .padding(horizontal = 10.dp, vertical = 6.dp)
+            .clickable {
+                clipboardManager.setText(AnnotatedString(resultQuad.textToCopy))
+                copiedFeedback = true
+            }
+            .testTag("pip_screen_card")
+    ) {
+        val availableHeight = maxHeight
+        val isVeryCompact = availableHeight < 140.dp
+
+        Column(
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.SpaceBetween,
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            // Header: Tab icon + Tab label, cycling buttons, and copy button
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(if (isVeryCompact) 24.dp else 28.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                // Tab Badge
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.weight(1f, fill = false)
+                ) {
+                    Icon(
+                        imageVector = tabIcon,
+                        contentDescription = tabTitle,
+                        tint = tabColor,
+                        modifier = Modifier.size(if (isVeryCompact) 14.dp else 16.dp)
+                    )
+                    Text(
+                        text = tabTitle,
+                        fontSize = if (isVeryCompact) 10.sp else 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = tabColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                // Quick Tab Switcher & Copy Controls
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    // Prev Tab button
+                    IconButton(
+                        onClick = {
+                            val prevIndex = if (currentTabIndex <= 0) allTabs.size - 1 else currentTabIndex - 1
+                            viewModel.setSelectedTab(allTabs[prevIndex])
+                        },
+                        modifier = Modifier
+                            .size(if (isVeryCompact) 22.dp else 26.dp)
+                            .testTag("btn_pip_prev_tab")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ChevronLeft,
+                            contentDescription = "Previous Tab",
+                            tint = Color.Gray,
+                            modifier = Modifier.size(if (isVeryCompact) 14.dp else 18.dp)
+                        )
+                    }
+
+                    // Next Tab button
+                    IconButton(
+                        onClick = {
+                            val nextIndex = (currentTabIndex + 1) % allTabs.size
+                            viewModel.setSelectedTab(allTabs[nextIndex])
+                        },
+                        modifier = Modifier
+                            .size(if (isVeryCompact) 22.dp else 26.dp)
+                            .testTag("btn_pip_next_tab")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ChevronRight,
+                            contentDescription = "Next Tab",
+                            tint = Color.Gray,
+                            modifier = Modifier.size(if (isVeryCompact) 14.dp else 18.dp)
+                        )
+                    }
+
+                    // Copy button
+                    IconButton(
+                        onClick = {
+                            clipboardManager.setText(AnnotatedString(resultQuad.textToCopy))
+                            copiedFeedback = true
+                        },
+                        modifier = Modifier
+                            .size(if (isVeryCompact) 22.dp else 26.dp)
+                            .testTag("btn_pip_copy")
+                    ) {
+                        Icon(
+                            imageVector = if (copiedFeedback) Icons.Default.Check else Icons.Default.ContentCopy,
+                            contentDescription = "Copy Result",
+                            tint = if (copiedFeedback) Color(0xFF06D6A0) else Color.LightGray,
+                            modifier = Modifier.size(if (isVeryCompact) 12.dp else 16.dp)
+                        )
+                    }
+                }
+            }
+
+            // Center Content: Expression / Input and Prominent Result
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center
+            ) {
+                // Top Input/Expression line
+                Text(
+                    text = resultQuad.topText,
+                    fontSize = if (isVeryCompact) 11.sp else 13.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    color = LightChalk.copy(alpha = 0.65f),
+                    textAlign = TextAlign.Center,
+                    fontFamily = FontFamily.SansSerif,
+                    modifier = Modifier.testTag("pip_expression_text")
+                )
+
+                Spacer(modifier = Modifier.height(if (isVeryCompact) 2.dp else 4.dp))
+
+                // Prominent Main Result line
+                Text(
+                    text = resultQuad.mainResultText,
+                    fontSize = if (isVeryCompact) 20.sp else 24.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center,
+                    fontFamily = FontFamily.SansSerif,
+                    modifier = Modifier.testTag("pip_result_text")
+                )
+            }
+
+            // Bottom Subtitle info line / Copied feedback indicator
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(if (isVeryCompact) 16.dp else 20.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                if (copiedFeedback) {
+                    Text(
+                        text = "Copied to clipboard!",
+                        fontSize = if (isVeryCompact) 9.sp else 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color(0xFF06D6A0),
+                        textAlign = TextAlign.Center,
+                        maxLines = 1
+                    )
+                } else {
+                    Text(
+                        text = resultQuad.subtitleText,
+                        fontSize = if (isVeryCompact) 9.sp else 11.sp,
+                        color = tabColor.copy(alpha = 0.75f),
+                        textAlign = TextAlign.Center,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.testTag("pip_subtitle_text")
+                    )
+                }
+            }
+        }
+    }
+}
+
 @Composable
 fun PipCalculatorScreen(
     expression: String,
@@ -3083,11 +3418,11 @@ fun GoldPriceScreen(
     val goldHistory by viewModel.goldHistory.collectAsStateWithLifecycle()
     val goldHistoryStatus by viewModel.goldHistoryStatus.collectAsStateWithLifecycle()
 
-    // Selected Currency for Gold calculation & display
-    var selectedCurrencyCode by remember { mutableStateOf("MYR") }
+    // Selected Currency for Gold calculation & display hoisted to ViewModel
+    val selectedCurrencyCode by viewModel.selectedGoldCurrency.collectAsStateWithLifecycle()
     val selectedRate = currencyRates[selectedCurrencyCode] ?: when (selectedCurrencyCode) {
         "USD" -> 1.0
-        "MYR" -> 4.72
+        "MYR" -> 4.0815
         "EUR" -> 0.92
         "GBP" -> 0.78
         "JPY" -> 155.0
@@ -3137,9 +3472,9 @@ fun GoldPriceScreen(
     // Scroll state for the column
     val scrollState = rememberScrollState()
 
-    // Calculator state
-    var goldWeightInput by remember { mutableStateOf("1") }
-    var selectedKaratIndex by remember { mutableStateOf(0) } // 0: 24K, 1: 22K, 2: 18K, 3: 14K
+    // Calculator state hoisted to ViewModel
+    val goldWeightInput by viewModel.goldWeightInput.collectAsStateWithLifecycle()
+    val selectedKaratIndex by viewModel.selectedGoldKaratIndex.collectAsStateWithLifecycle()
     val karats = listOf("24K (99.9%)", "22K (91.6%)", "18K (75.0%)", "14K (58.5%)")
     val karatPurities = listOf(1.0, 0.916, 0.75, 0.585)
 
@@ -3151,23 +3486,7 @@ fun GoldPriceScreen(
     val isInPip = LocalIsInPip.current
 
     val onNumpadKeyClick: (String) -> Unit = { key ->
-        if (key == "⌫") {
-            if (goldWeightInput.isNotEmpty()) {
-                goldWeightInput = goldWeightInput.dropLast(1)
-            }
-        } else if (key == ".") {
-            if (!goldWeightInput.contains(".")) {
-                goldWeightInput = if (goldWeightInput.isEmpty()) "0." else goldWeightInput + "."
-            }
-        } else {
-            if (goldWeightInput == "0") {
-                goldWeightInput = key
-            } else {
-                if (goldWeightInput.length < 8) {
-                    goldWeightInput += key
-                }
-            }
-        }
+        viewModel.onGoldNumpadKey(key)
     }
 
     @Composable
@@ -3330,7 +3649,7 @@ fun GoldPriceScreen(
                                             }
                                         },
                                         onClick = {
-                                            selectedCurrencyCode = code
+                                            viewModel.setSelectedGoldCurrency(code)
                                             expandedDropdown = false
                                         }
                                     )
@@ -3360,7 +3679,7 @@ fun GoldPriceScreen(
                                         if (isSelected) Color(0xFFFFD700) else Color.Gray.copy(alpha = 0.2f),
                                         RoundedCornerShape(8.dp)
                                     )
-                                    .clickable { selectedCurrencyCode = code }
+                                    .clickable { viewModel.setSelectedGoldCurrency(code) }
                                     .padding(horizontal = 10.dp, vertical = 6.dp)
                             ) {
                                 Text(
@@ -3749,7 +4068,7 @@ fun GoldPriceScreen(
                                     color = if (isSelected) Color(0xFFFFD700) else Color.Gray.copy(alpha = 0.2f),
                                     shape = RoundedCornerShape(10.dp)
                                 )
-                                .clickable { selectedKaratIndex = index }
+                                .clickable { viewModel.setSelectedGoldKaratIndex(index) }
                                 .padding(horizontal = 14.dp, vertical = 10.dp)
                         ) {
                             Text(

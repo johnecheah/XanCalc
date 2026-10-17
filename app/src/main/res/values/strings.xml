@@ -1,3 +1,9 @@
 <resources>
     <string name="app_name">XanCalc</string>
+    <string name="widget_standard_calculator_name">Standard Calculator (5x2)</string>
+    <string name="widget_standard_calculator_desc">Full 5x2 home screen standard calculator with real-time calculations.</string>
+    <string name="widget_currency_converter_name">Currency Converter (5x2)</string>
+    <string name="widget_currency_converter_desc">Live exchange rate currency converter with interactive numeric keypad.</string>
+    <string name="widget_gold_chart_name">Gold Price &amp; Chart (5x2)</string>
+    <string name="widget_gold_chart_desc">Live gold spot prices, historical price chart, and purity value calculator.</string>
 </resources>

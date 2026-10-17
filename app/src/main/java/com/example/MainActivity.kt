@@ -1,5 +1,6 @@
 package com.example
 
+import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
@@ -36,11 +37,40 @@ class MainActivity : ComponentActivity() {
     val factory = CalculatorViewModelFactory(application)
     viewModel = ViewModelProvider(this, factory)[CalculatorViewModel::class.java]
 
+    handleWidgetExpression(intent)
+
     setContent {
       MyApplicationTheme {
         Surface(modifier = Modifier.fillMaxSize()) {
           CalculatorApp(viewModel = viewModel)
         }
+      }
+    }
+  }
+
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    setIntent(intent)
+    handleWidgetExpression(intent)
+  }
+
+  private fun handleWidgetExpression(intent: Intent?) {
+    if (!::viewModel.isInitialized) return
+    val openTab = intent?.getStringExtra("open_tab")
+    if (openTab == "CURRENCY") {
+      viewModel.setSelectedTab(com.example.ui.CalculatorTab.CURRENCY)
+      return
+    } else if (openTab == "GOLD") {
+      viewModel.setSelectedTab(com.example.ui.CalculatorTab.GOLD)
+      return
+    }
+
+    val loadExpr = intent?.getStringExtra("load_expression")
+    if (!loadExpr.isNullOrEmpty()) {
+      viewModel.setSelectedTab(com.example.ui.CalculatorTab.STANDARD)
+      viewModel.onKeyPress("AC")
+      for (ch in loadExpr) {
+        viewModel.onKeyPress(ch.toString())
       }
     }
   }
@@ -54,6 +84,19 @@ class MainActivity : ComponentActivity() {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
       window.isNavigationBarContrastEnforced = false
     }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+      setPictureInPictureParams(
+        android.app.PictureInPictureParams.Builder()
+          .setAutoEnterEnabled(false)
+          .build()
+      )
+    }
+  }
+
+  public override fun onUserLeaveHint() {
+    super.onUserLeaveHint()
+    // Intentionally do not enter PiP on minimize/home gesture.
+    // PiP is only triggered when explicitly clicking the PiP button/icon in the UI.
   }
 
   override fun dispatchKeyEvent(event: KeyEvent): Boolean {
