@@ -172,16 +172,16 @@
             <TextView
                 android:id="@+id/btn_gold_period"
                 android:layout_width="wrap_content"
-                android:layout_height="18dp"
+                android:layout_height="22dp"
                 android:background="@drawable/bg_widget_chip_gold"
                 android:clickable="true"
                 android:focusable="true"
                 android:gravity="center"
-                android:paddingStart="6dp"
-                android:paddingEnd="6dp"
+                android:paddingStart="7dp"
+                android:paddingEnd="7dp"
                 android:text="30D ▼"
                 android:textColor="#FFD700"
-                android:textSize="9sp"
+                android:textSize="10sp"
                 android:textStyle="bold" />
 
             <TextView
@@ -199,15 +199,15 @@
 
             <TextView
                 android:id="@+id/btn_gold_refresh"
-                android:layout_width="20dp"
-                android:layout_height="18dp"
+                android:layout_width="28dp"
+                android:layout_height="22dp"
                 android:background="@drawable/bg_widget_chip"
                 android:clickable="true"
                 android:focusable="true"
                 android:gravity="center"
                 android:text="↻"
                 android:textColor="#FFD700"
-                android:textSize="11sp"
+                android:textSize="13sp"
                 android:textStyle="bold" />
         </LinearLayout>
 

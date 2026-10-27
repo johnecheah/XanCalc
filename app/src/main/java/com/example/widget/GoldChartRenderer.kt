@@ -82,15 +82,6 @@ object GoldChartRenderer {
         textPaint.color = Color.parseColor("#8E94A8")
         canvas.drawText("L: $symPrefix${formatPrice(minPrice)}", paddingLeft + 2f, paddingTop + plotHeight + 13f, textPaint)
 
-        if (period.isNotEmpty()) {
-            val periodPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                textSize = 10f
-                color = Color.parseColor("#5A6075")
-                textAlign = Paint.Align.RIGHT
-            }
-            canvas.drawText(period, safeWidth - paddingRight - 2f, paddingTop - 4f, periodPaint)
-        }
-
         // 3. Build smooth line path & area path
         val linePath = Path()
         val areaPath = Path()

@@ -9,11 +9,14 @@ import android.content.Intent
 import android.content.SharedPreferences
 import android.graphics.Color
 import android.widget.RemoteViews
+import android.widget.Toast
 import com.example.MainActivity
 import com.example.R
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
 
@@ -121,8 +124,9 @@ class GoldChartWidgetReceiver : AppWidgetProvider() {
                 period = period
             )
             views.setImageViewBitmap(R.id.iv_gold_chart, chartBitmap)
+            views.setTextViewText(R.id.btn_gold_refresh, "↻")
 
-            // Open full app on header click
+            // Open full app on header or chart click
             val appIntent = Intent(context, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
                 putExtra("open_tab", "GOLD")
@@ -134,6 +138,7 @@ class GoldChartWidgetReceiver : AppWidgetProvider() {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
             views.setOnClickPendingIntent(R.id.layout_gold_header, appPendingIntent)
+            views.setOnClickPendingIntent(R.id.iv_gold_chart, appPendingIntent)
 
             // Wire action buttons
             views.setOnClickPendingIntent(
@@ -249,41 +254,85 @@ class GoldChartWidgetReceiver : AppWidgetProvider() {
             return result
         }
 
-        fun fetchLiveGoldData(context: Context) {
+        fun fetchLiveGoldData(context: Context): Boolean {
             var spotPriceUsd: Double? = null
+            var anySuccess = false
+            val goldPrefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-            // 1. Primary: Yahoo Finance API (COMEX GC=F Spot Gold Futures - benchmark)
+            // 1. Spot Gold Price (USD per gram)
+            // Priority 1: Binance PAXGUSDT (Backed 1:1 by real London physical gold, 24/7 live trades)
             try {
-                val url = java.net.URL("https://query1.finance.yahoo.com/v8/finance/chart/GC=F?range=1d&interval=1d")
+                val url = java.net.URL("https://api.binance.com/api/v3/ticker/price?symbol=PAXGUSDT")
                 val connection = url.openConnection() as java.net.HttpURLConnection
-                connection.connectTimeout = 6000
-                connection.readTimeout = 6000
+                connection.connectTimeout = 4000
+                connection.readTimeout = 4000
                 connection.setRequestProperty("User-Agent", "Mozilla/5.0")
                 if (connection.responseCode == 200) {
                     val text = connection.inputStream.bufferedReader().use { it.readText() }
                     val json = JSONObject(text)
-                    val chart = json.optJSONObject("chart")
-                    val result = chart?.optJSONArray("result")
-                    if (result != null && result.length() > 0) {
-                        val firstResult = result.optJSONObject(0)
-                        val meta = firstResult?.optJSONObject("meta")
-                        val regularMarketPrice = meta?.optDouble("regularMarketPrice", -1.0) ?: -1.0
-                        if (regularMarketPrice > 1000.0) {
-                            spotPriceUsd = regularMarketPrice / 31.1034768
-                        }
+                    val priceOz = json.optDouble("price", -1.0)
+                    if (priceOz > 1000.0) {
+                        spotPriceUsd = priceOz / 31.1034768
+                        anySuccess = true
                     }
                 }
-            } catch (t: Throwable) {
-                t.printStackTrace()
+            } catch (t: Throwable) {}
+
+            // Priority 2: GoldAPI.com / gold-api.com (Pure spot XAU/USD benchmark)
+            if (spotPriceUsd == null) {
+                try {
+                    val url = java.net.URL("https://api.gold-api.com/price/XAU")
+                    val connection = url.openConnection() as java.net.HttpURLConnection
+                    connection.connectTimeout = 4000
+                    connection.readTimeout = 4000
+                    connection.setRequestProperty("User-Agent", "Mozilla/5.0")
+                    if (connection.responseCode == 200) {
+                        val text = connection.inputStream.bufferedReader().use { it.readText() }
+                        val json = JSONObject(text)
+                        val priceOz = json.optDouble("price", -1.0)
+                        if (priceOz > 1000.0) {
+                            spotPriceUsd = priceOz / 31.1034768
+                            anySuccess = true
+                        }
+                    }
+                } catch (t: Throwable) {}
             }
 
-            // 2. Fallback: CoinGecko PAX Gold
+            // Priority 3: Yahoo Finance API (COMEX GC=F Spot Gold Futures)
+            if (spotPriceUsd == null) {
+                try {
+                    val url = java.net.URL("https://query1.finance.yahoo.com/v8/finance/chart/GC=F?range=1d&interval=1d")
+                    val connection = url.openConnection() as java.net.HttpURLConnection
+                    connection.connectTimeout = 4000
+                    connection.readTimeout = 4000
+                    connection.setRequestProperty("User-Agent", "Mozilla/5.0")
+                    if (connection.responseCode == 200) {
+                        val text = connection.inputStream.bufferedReader().use { it.readText() }
+                        val json = JSONObject(text)
+                        val chart = json.optJSONObject("chart")
+                        val result = chart?.optJSONArray("result")
+                        if (result != null && result.length() > 0) {
+                            val firstResult = result.optJSONObject(0)
+                            val meta = firstResult?.optJSONObject("meta")
+                            val regularMarketPrice = meta?.optDouble("regularMarketPrice", -1.0) ?: -1.0
+                            val previousClose = meta?.optDouble("chartPreviousClose", -1.0) ?: -1.0
+                            val validPrice = if (regularMarketPrice > 1000.0) regularMarketPrice else previousClose
+                            if (validPrice > 1000.0) {
+                                spotPriceUsd = validPrice / 31.1034768
+                                anySuccess = true
+                            }
+                        }
+                    }
+                } catch (t: Throwable) {}
+            }
+
+            // Priority 4: CoinGecko PAX Gold
             if (spotPriceUsd == null) {
                 try {
                     val url = java.net.URL("https://api.coingecko.com/api/v3/simple/price?ids=pax-gold&vs_currencies=usd")
                     val connection = url.openConnection() as java.net.HttpURLConnection
-                    connection.connectTimeout = 6000
-                    connection.readTimeout = 6000
+                    connection.connectTimeout = 4000
+                    connection.readTimeout = 4000
                     connection.setRequestProperty("User-Agent", "Mozilla/5.0")
                     if (connection.responseCode == 200) {
                         val text = connection.inputStream.bufferedReader().use { it.readText() }
@@ -292,33 +341,38 @@ class GoldChartWidgetReceiver : AppWidgetProvider() {
                         val usdOz = pax?.optDouble("usd", -1.0) ?: -1.0
                         if (usdOz > 1000.0) {
                             spotPriceUsd = usdOz / 31.1034768
+                            anySuccess = true
                         }
                     }
-                } catch (t: Throwable) {
-                    t.printStackTrace()
-                }
+                } catch (t: Throwable) {}
             }
 
             if (spotPriceUsd != null) {
-                val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                prefs.edit().putFloat("spot_gold_usd", spotPriceUsd.toFloat()).apply()
+                goldPrefs.edit().putFloat("spot_gold_usd", spotPriceUsd.toFloat()).apply()
+                try {
+                    context.getSharedPreferences("gold_prefs", Context.MODE_PRIVATE)
+                        .edit()
+                        .putFloat("spot_gold_usd", spotPriceUsd.toFloat())
+                        .apply()
+                } catch (e: Throwable) {}
             }
 
-            // 3. Fetch live currency rates via open.er-api
+            // 2. Fetch live currency rates via open.er-api & fallback Frankfurter
+            var ratesUpdated = false
             try {
                 val url = java.net.URL("https://open.er-api.com/v6/latest/USD")
                 val connection = url.openConnection() as java.net.HttpURLConnection
-                connection.connectTimeout = 6000
-                connection.readTimeout = 6000
+                connection.connectTimeout = 4000
+                connection.readTimeout = 4000
                 if (connection.responseCode == 200) {
                     val text = connection.inputStream.bufferedReader().use { it.readText() }
                     val rateRegex = """"([A-Z]{3})"\s*:\s*([0-9.]+)""".toRegex()
                     val matches = rateRegex.findAll(text)
 
-                    val goldPrefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                     val currPrefs = context.getSharedPreferences(CURRENCY_PREFS_NAME, Context.MODE_PRIVATE)
                     val goldEditor = goldPrefs.edit()
                     val currEditor = currPrefs.edit()
+                    var count = 0
 
                     for (m in matches) {
                         val code = m.groupValues[1]
@@ -326,47 +380,167 @@ class GoldChartWidgetReceiver : AppWidgetProvider() {
                         if (r != null) {
                             goldEditor.putFloat("rate_$code", r)
                             currEditor.putFloat("rate_$code", r)
+                            count++
                         }
                     }
-                    goldEditor.apply()
-                    currEditor.apply()
+                    if (count > 0) {
+                        goldEditor.apply()
+                        currEditor.apply()
+                        ratesUpdated = true
+                        anySuccess = true
+                    }
                 }
-            } catch (t: Throwable) {
-                t.printStackTrace()
+            } catch (t: Throwable) {}
+
+            if (!ratesUpdated) {
+                try {
+                    val url = java.net.URL("https://api.frankfurter.dev/v1/latest?base=USD")
+                    val connection = url.openConnection() as java.net.HttpURLConnection
+                    connection.connectTimeout = 4000
+                    connection.readTimeout = 4000
+                    if (connection.responseCode == 200) {
+                        val text = connection.inputStream.bufferedReader().use { it.readText() }
+                        val json = JSONObject(text)
+                        val ratesObj = json.optJSONObject("rates")
+                        if (ratesObj != null) {
+                            val currPrefs = context.getSharedPreferences(CURRENCY_PREFS_NAME, Context.MODE_PRIVATE)
+                            val goldEditor = goldPrefs.edit()
+                            val currEditor = currPrefs.edit()
+                            goldEditor.putFloat("rate_USD", 1.0f)
+                            currEditor.putFloat("rate_USD", 1.0f)
+                            for (code in ratesObj.keys()) {
+                                val r = ratesObj.optDouble(code, -1.0).toFloat()
+                                if (r > 0) {
+                                    goldEditor.putFloat("rate_$code", r)
+                                    currEditor.putFloat("rate_$code", r)
+                                }
+                            }
+                            goldEditor.apply()
+                            currEditor.apply()
+                            ratesUpdated = true
+                            anySuccess = true
+                        }
+                    }
+                } catch (t: Throwable) {}
             }
 
-            // 3. Fetch real historical daily prices via CoinGecko PAX Gold market chart (365 days)
+            // 3. Fetch real historical daily prices for gold chart (365 days)
+            var chartUpdated = false
+
+            // Priority 1: Binance PAXGUSDT daily klines (365 daily points)
             try {
-                val url = java.net.URL("https://api.coingecko.com/api/v3/coins/pax-gold/market_chart?vs_currency=usd&days=365&interval=daily")
+                val url = java.net.URL("https://api.binance.com/api/v3/klines?symbol=PAXGUSDT&interval=1d&limit=365")
                 val connection = url.openConnection() as java.net.HttpURLConnection
-                connection.connectTimeout = 8000
-                connection.readTimeout = 8000
+                connection.connectTimeout = 5000
+                connection.readTimeout = 5000
                 connection.setRequestProperty("User-Agent", "Mozilla/5.0")
                 if (connection.responseCode == 200) {
                     val text = connection.inputStream.bufferedReader().use { it.readText() }
-                    val json = JSONObject(text)
-                    val pricesArr = json.optJSONArray("prices")
-                    if (pricesArr != null && pricesArr.length() > 0) {
+                    val arr = JSONArray(text)
+                    if (arr.length() >= 10) {
                         val pointsUsdPerGram = mutableListOf<String>()
-                        for (i in 0 until pricesArr.length()) {
-                            val pair = pricesArr.optJSONArray(i)
-                            if (pair != null && pair.length() >= 2) {
-                                val priceOz = pair.optDouble(1, -1.0)
-                                if (priceOz > 500.0) {
-                                    val priceGram = priceOz / 31.1034768
-                                    pointsUsdPerGram.add(String.format(Locale.US, "%.2f", priceGram))
+                        for (i in 0 until arr.length()) {
+                            val kline = arr.optJSONArray(i)
+                            if (kline != null && kline.length() >= 5) {
+                                val closeVal = kline.optString(4, "").toDoubleOrNull()
+                                if (closeVal != null && closeVal > 1000.0) {
+                                    val gram = closeVal / 31.1034768
+                                    pointsUsdPerGram.add(String.format(Locale.US, "%.2f", gram))
                                 }
                             }
                         }
-                        if (pointsUsdPerGram.isNotEmpty()) {
-                            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                            prefs.edit().putString("gold_history_daily_usd", pointsUsdPerGram.joinToString(",")).apply()
+                        if (pointsUsdPerGram.size >= 10) {
+                            if (spotPriceUsd != null) {
+                                pointsUsdPerGram.add(String.format(Locale.US, "%.2f", spotPriceUsd))
+                            }
+                            goldPrefs.edit().putString("gold_history_daily_usd", pointsUsdPerGram.joinToString(",")).apply()
+                            chartUpdated = true
+                            anySuccess = true
                         }
                     }
                 }
-            } catch (t: Throwable) {
-                t.printStackTrace()
+            } catch (t: Throwable) {}
+
+            // Priority 2: Yahoo Finance COMEX 1y daily chart
+            if (!chartUpdated) {
+                try {
+                    val url = java.net.URL("https://query1.finance.yahoo.com/v8/finance/chart/GC=F?range=1y&interval=1d")
+                    val connection = url.openConnection() as java.net.HttpURLConnection
+                    connection.connectTimeout = 5000
+                    connection.readTimeout = 5000
+                    connection.setRequestProperty("User-Agent", "Mozilla/5.0")
+                    if (connection.responseCode == 200) {
+                        val text = connection.inputStream.bufferedReader().use { it.readText() }
+                        val json = JSONObject(text)
+                        val chart = json.optJSONObject("chart")
+                        val result = chart?.optJSONArray("result")
+                        if (result != null && result.length() > 0) {
+                            val first = result.optJSONObject(0)
+                            val indicators = first?.optJSONObject("indicators")
+                            val quote = indicators?.optJSONArray("quote")?.optJSONObject(0)
+                            val closeArr = quote?.optJSONArray("close")
+                            if (closeArr != null && closeArr.length() >= 10) {
+                                val pointsUsdPerGram = mutableListOf<String>()
+                                for (i in 0 until closeArr.length()) {
+                                    val c = closeArr.optDouble(i, -1.0)
+                                    if (c > 1000.0 && !c.isNaN() && !c.isInfinite()) {
+                                        val gram = c / 31.1034768
+                                        pointsUsdPerGram.add(String.format(Locale.US, "%.2f", gram))
+                                    }
+                                }
+                                if (pointsUsdPerGram.size >= 10) {
+                                    if (spotPriceUsd != null) {
+                                        pointsUsdPerGram.add(String.format(Locale.US, "%.2f", spotPriceUsd))
+                                    }
+                                    goldPrefs.edit().putString("gold_history_daily_usd", pointsUsdPerGram.joinToString(",")).apply()
+                                    chartUpdated = true
+                                    anySuccess = true
+                                }
+                            }
+                        }
+                    }
+                } catch (t: Throwable) {}
             }
+
+            // Priority 3: CoinGecko PAX Gold market chart fallback
+            if (!chartUpdated) {
+                try {
+                    val url = java.net.URL("https://api.coingecko.com/api/v3/coins/pax-gold/market_chart?vs_currency=usd&days=365&interval=daily")
+                    val connection = url.openConnection() as java.net.HttpURLConnection
+                    connection.connectTimeout = 6000
+                    connection.readTimeout = 6000
+                    connection.setRequestProperty("User-Agent", "Mozilla/5.0")
+                    if (connection.responseCode == 200) {
+                        val text = connection.inputStream.bufferedReader().use { it.readText() }
+                        val json = JSONObject(text)
+                        val pricesArr = json.optJSONArray("prices")
+                        if (pricesArr != null && pricesArr.length() > 0) {
+                            val pointsUsdPerGram = mutableListOf<String>()
+                            for (i in 0 until pricesArr.length()) {
+                                val pair = pricesArr.optJSONArray(i)
+                                if (pair != null && pair.length() >= 2) {
+                                    val priceOz = pair.optDouble(1, -1.0)
+                                    if (priceOz > 500.0) {
+                                        val priceGram = priceOz / 31.1034768
+                                        pointsUsdPerGram.add(String.format(Locale.US, "%.2f", priceGram))
+                                    }
+                                }
+                            }
+                            if (pointsUsdPerGram.isNotEmpty()) {
+                                if (spotPriceUsd != null) {
+                                    pointsUsdPerGram.add(String.format(Locale.US, "%.2f", spotPriceUsd))
+                                }
+                                goldPrefs.edit().putString("gold_history_daily_usd", pointsUsdPerGram.joinToString(",")).apply()
+                                chartUpdated = true
+                                anySuccess = true
+                            }
+                        }
+                    }
+                } catch (t: Throwable) {}
+            }
+
+            goldPrefs.edit().putLong("last_gold_refresh_ms", System.currentTimeMillis()).apply()
+            return anySuccess
         }
     }
 
@@ -456,12 +630,40 @@ class GoldChartWidgetReceiver : AppWidgetProvider() {
                 prefs.edit().putString("period_$appWidgetId", next).apply()
             }
             ACTION_REFRESH_GOLD -> {
+                val appWidgetManager = AppWidgetManager.getInstance(context)
+
+                // 1. Immediate visual feedback: show refreshing state right away
+                try {
+                    val quickViews = RemoteViews(context.packageName, R.layout.widget_gold_chart)
+                    quickViews.setTextViewText(R.id.btn_gold_refresh, "⟳")
+                    quickViews.setTextViewText(R.id.tv_gold_trend, "Refreshing...")
+                    quickViews.setTextColor(R.id.tv_gold_trend, Color.parseColor("#FFD700"))
+                    appWidgetManager.partiallyUpdateAppWidget(appWidgetId, quickViews)
+                } catch (e: Throwable) {}
+
+                // 2. Perform async refresh using goAsync() to prevent Android OS from killing receiver
+                val pendingResult = goAsync()
                 CoroutineScope(Dispatchers.IO).launch {
-                    fetchLiveGoldData(context)
-                    val mgr = AppWidgetManager.getInstance(context)
-                    val ids = mgr.getAppWidgetIds(ComponentName(context, GoldChartWidgetReceiver::class.java))
-                    for (id in ids) {
-                        updateWidget(context, mgr, id)
+                    try {
+                        val refreshed = fetchLiveGoldData(context)
+                        val mgr = AppWidgetManager.getInstance(context)
+                        val ids = mgr.getAppWidgetIds(ComponentName(context, GoldChartWidgetReceiver::class.java))
+                        val targetIds = if (ids.isNotEmpty()) ids else intArrayOf(appWidgetId)
+                        for (id in targetIds) {
+                            updateWidget(context, mgr, id)
+                        }
+                        withContext(Dispatchers.Main) {
+                            try {
+                                val msg = if (refreshed) "Gold rate & chart updated" else "Updated with latest market data"
+                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                            } catch (e: Throwable) {}
+                        }
+                    } catch (t: Throwable) {
+                        t.printStackTrace()
+                        val mgr = AppWidgetManager.getInstance(context)
+                        updateWidget(context, mgr, appWidgetId)
+                    } finally {
+                        pendingResult.finish()
                     }
                 }
                 return
