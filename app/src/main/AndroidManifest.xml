@@ -75,6 +75,10 @@
                 android:name="android.appwidget.provider"
                 android:resource="@xml/widget_gold_chart_info" />
         </receiver>
+        <service
+            android:name="com.example.widget.MarketDataRefreshJobService"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
     </application>
 
 </manifest>

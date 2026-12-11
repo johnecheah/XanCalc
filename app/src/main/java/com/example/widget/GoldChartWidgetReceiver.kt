@@ -357,71 +357,9 @@ class GoldChartWidgetReceiver : AppWidgetProvider() {
                 } catch (e: Throwable) {}
             }
 
-            // 2. Fetch live currency rates via open.er-api & fallback Frankfurter
-            var ratesUpdated = false
-            try {
-                val url = java.net.URL("https://open.er-api.com/v6/latest/USD")
-                val connection = url.openConnection() as java.net.HttpURLConnection
-                connection.connectTimeout = 4000
-                connection.readTimeout = 4000
-                if (connection.responseCode == 200) {
-                    val text = connection.inputStream.bufferedReader().use { it.readText() }
-                    val rateRegex = """"([A-Z]{3})"\s*:\s*([0-9.]+)""".toRegex()
-                    val matches = rateRegex.findAll(text)
-
-                    val currPrefs = context.getSharedPreferences(CURRENCY_PREFS_NAME, Context.MODE_PRIVATE)
-                    val goldEditor = goldPrefs.edit()
-                    val currEditor = currPrefs.edit()
-                    var count = 0
-
-                    for (m in matches) {
-                        val code = m.groupValues[1]
-                        val r = m.groupValues[2].toFloatOrNull()
-                        if (r != null) {
-                            goldEditor.putFloat("rate_$code", r)
-                            currEditor.putFloat("rate_$code", r)
-                            count++
-                        }
-                    }
-                    if (count > 0) {
-                        goldEditor.apply()
-                        currEditor.apply()
-                        ratesUpdated = true
-                        anySuccess = true
-                    }
-                }
-            } catch (t: Throwable) {}
-
-            if (!ratesUpdated) {
-                try {
-                    val url = java.net.URL("https://api.frankfurter.dev/v1/latest?base=USD")
-                    val connection = url.openConnection() as java.net.HttpURLConnection
-                    connection.connectTimeout = 4000
-                    connection.readTimeout = 4000
-                    if (connection.responseCode == 200) {
-                        val text = connection.inputStream.bufferedReader().use { it.readText() }
-                        val json = JSONObject(text)
-                        val ratesObj = json.optJSONObject("rates")
-                        if (ratesObj != null) {
-                            val currPrefs = context.getSharedPreferences(CURRENCY_PREFS_NAME, Context.MODE_PRIVATE)
-                            val goldEditor = goldPrefs.edit()
-                            val currEditor = currPrefs.edit()
-                            goldEditor.putFloat("rate_USD", 1.0f)
-                            currEditor.putFloat("rate_USD", 1.0f)
-                            for (code in ratesObj.keys()) {
-                                val r = ratesObj.optDouble(code, -1.0).toFloat()
-                                if (r > 0) {
-                                    goldEditor.putFloat("rate_$code", r)
-                                    currEditor.putFloat("rate_$code", r)
-                                }
-                            }
-                            goldEditor.apply()
-                            currEditor.apply()
-                            ratesUpdated = true
-                            anySuccess = true
-                        }
-                    }
-                } catch (t: Throwable) {}
+            // 2. Fetch live currency rates via shared MarketDataSync
+            if (MarketDataSync.fetchAndSaveCurrencyRates(context)) {
+                anySuccess = true
             }
 
             // 3. Fetch real historical daily prices for gold chart (365 days)
@@ -539,7 +477,9 @@ class GoldChartWidgetReceiver : AppWidgetProvider() {
                 } catch (t: Throwable) {}
             }
 
-            goldPrefs.edit().putLong("last_gold_refresh_ms", System.currentTimeMillis()).apply()
+            if (spotPriceUsd != null || chartUpdated) {
+                goldPrefs.edit().putLong(MarketDataSync.PREF_LAST_GOLD_REFRESH_MS, System.currentTimeMillis()).apply()
+            }
             return anySuccess
         }
     }
@@ -550,26 +490,41 @@ class GoldChartWidgetReceiver : AppWidgetProvider() {
             updateWidget(context, appWidgetManager, appWidgetId)
         }
 
-        // Daily background refresh of live gold data and rates
+        // Ensure hourly background refresh job is scheduled
+        MarketDataSync.scheduleHourlyRefresh(context)
+
+        // Hourly background refresh of live gold data and rates
+        val pendingResult = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
-            fetchLiveGoldData(context)
-            for (appWidgetId in appWidgetIds) {
-                updateWidget(context, appWidgetManager, appWidgetId)
+            try {
+                MarketDataSync.refreshGoldAndCurrencyData(context, force = false)
+            } catch (t: Throwable) {
+                t.printStackTrace()
+            } finally {
+                pendingResult?.finish()
             }
         }
     }
 
     override fun onEnabled(context: Context) {
         super.onEnabled(context)
+        MarketDataSync.scheduleHourlyRefresh(context)
         // Immediate initial refresh on widget addition
+        val pendingResult = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
-            fetchLiveGoldData(context)
-            val mgr = AppWidgetManager.getInstance(context)
-            val ids = mgr.getAppWidgetIds(ComponentName(context, GoldChartWidgetReceiver::class.java))
-            for (id in ids) {
-                updateWidget(context, mgr, id)
+            try {
+                MarketDataSync.refreshGoldAndCurrencyData(context, force = true)
+            } catch (t: Throwable) {
+                t.printStackTrace()
+            } finally {
+                pendingResult?.finish()
             }
         }
+    }
+
+    override fun onDisabled(context: Context) {
+        super.onDisabled(context)
+        MarketDataSync.cancelHourlyRefreshIfNoWidgets(context)
     }
 
     override fun onReceive(context: Context, intent: Intent) {
@@ -645,13 +600,7 @@ class GoldChartWidgetReceiver : AppWidgetProvider() {
                 val pendingResult = goAsync()
                 CoroutineScope(Dispatchers.IO).launch {
                     try {
-                        val refreshed = fetchLiveGoldData(context)
-                        val mgr = AppWidgetManager.getInstance(context)
-                        val ids = mgr.getAppWidgetIds(ComponentName(context, GoldChartWidgetReceiver::class.java))
-                        val targetIds = if (ids.isNotEmpty()) ids else intArrayOf(appWidgetId)
-                        for (id in targetIds) {
-                            updateWidget(context, mgr, id)
-                        }
+                        val refreshed = MarketDataSync.refreshGoldAndCurrencyData(context, force = true)
                         withContext(Dispatchers.Main) {
                             try {
                                 val msg = if (refreshed) "Gold rate & chart updated" else "Updated with latest market data"
@@ -660,10 +609,9 @@ class GoldChartWidgetReceiver : AppWidgetProvider() {
                         }
                     } catch (t: Throwable) {
                         t.printStackTrace()
-                        val mgr = AppWidgetManager.getInstance(context)
-                        updateWidget(context, mgr, appWidgetId)
+                        MarketDataSync.refreshAllWidgetsUI(context)
                     } finally {
-                        pendingResult.finish()
+                        pendingResult?.finish()
                     }
                 }
                 return

@@ -7,11 +7,13 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.widget.RemoteViews
+import android.widget.Toast
 import com.example.MainActivity
 import com.example.R
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 
 class CurrencyConverterWidgetReceiver : AppWidgetProvider() {
@@ -173,26 +175,41 @@ class CurrencyConverterWidgetReceiver : AppWidgetProvider() {
             updateWidget(context, appWidgetManager, appWidgetId)
         }
 
-        // Daily background refresh of live exchange rates
+        // Ensure hourly background refresh job is scheduled
+        MarketDataSync.scheduleHourlyRefresh(context)
+
+        // Hourly background refresh of live exchange rates
+        val pendingResult = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
-            fetchLiveRates(context)
-            for (appWidgetId in appWidgetIds) {
-                updateWidget(context, appWidgetManager, appWidgetId)
+            try {
+                MarketDataSync.refreshCurrencyData(context, force = false)
+            } catch (t: Throwable) {
+                t.printStackTrace()
+            } finally {
+                pendingResult?.finish()
             }
         }
     }
 
     override fun onEnabled(context: Context) {
         super.onEnabled(context)
+        MarketDataSync.scheduleHourlyRefresh(context)
         // Immediate initial refresh on widget addition
+        val pendingResult = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
-            fetchLiveRates(context)
-            val mgr = AppWidgetManager.getInstance(context)
-            val ids = mgr.getAppWidgetIds(ComponentName(context, CurrencyConverterWidgetReceiver::class.java))
-            for (id in ids) {
-                updateWidget(context, mgr, id)
+            try {
+                MarketDataSync.refreshCurrencyData(context, force = true)
+            } catch (t: Throwable) {
+                t.printStackTrace()
+            } finally {
+                pendingResult?.finish()
             }
         }
+    }
+
+    override fun onDisabled(context: Context) {
+        super.onDisabled(context)
+        MarketDataSync.cancelHourlyRefreshIfNoWidgets(context)
     }
 
     override fun onReceive(context: Context, intent: Intent) {
@@ -278,10 +295,29 @@ class CurrencyConverterWidgetReceiver : AppWidgetProvider() {
                 } catch (e: Throwable) {}
             }
             ACTION_REFRESH_RATES -> {
+                val appWidgetManager = AppWidgetManager.getInstance(context)
+                try {
+                    val quickViews = RemoteViews(context.packageName, R.layout.widget_currency_converter)
+                    quickViews.setTextViewText(R.id.btn_currency_refresh, "⟳")
+                    appWidgetManager.partiallyUpdateAppWidget(appWidgetId, quickViews)
+                } catch (_: Throwable) {}
+
+                val pendingResult = goAsync()
                 CoroutineScope(Dispatchers.IO).launch {
-                    fetchLiveRates(context)
-                    val mgr = AppWidgetManager.getInstance(context)
-                    updateWidget(context, mgr, appWidgetId)
+                    try {
+                        val refreshed = MarketDataSync.refreshCurrencyData(context, force = true)
+                        withContext(Dispatchers.Main) {
+                            try {
+                                val msg = if (refreshed) "Currency rates updated" else "Updated with latest rates"
+                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                            } catch (_: Throwable) {}
+                        }
+                    } catch (t: Throwable) {
+                        t.printStackTrace()
+                        MarketDataSync.refreshAllWidgetsUI(context)
+                    } finally {
+                        pendingResult?.finish()
+                    }
                 }
                 return
             }
@@ -289,37 +325,5 @@ class CurrencyConverterWidgetReceiver : AppWidgetProvider() {
 
         val appWidgetManager = AppWidgetManager.getInstance(context)
         updateWidget(context, appWidgetManager, appWidgetId)
-    }
-
-    private fun fetchLiveRates(context: Context) {
-        try {
-            val url = java.net.URL("https://open.er-api.com/v6/latest/USD")
-            val connection = url.openConnection() as java.net.HttpURLConnection
-            connection.connectTimeout = 6000
-            connection.readTimeout = 6000
-            if (connection.responseCode == 200) {
-                val text = connection.inputStream.bufferedReader().use { it.readText() }
-                val rateRegex = """"([A-Z]{3})"\s*:\s*([0-9.]+)""".toRegex()
-                val matches = rateRegex.findAll(text)
-
-                val currPrefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                val goldPrefs = context.getSharedPreferences("xancalc_gold_widget_prefs", Context.MODE_PRIVATE)
-                val currEditor = currPrefs.edit()
-                val goldEditor = goldPrefs.edit()
-
-                for (match in matches) {
-                    val code = match.groupValues[1]
-                    val rate = match.groupValues[2].toFloatOrNull()
-                    if (rate != null) {
-                        currEditor.putFloat("rate_$code", rate)
-                        goldEditor.putFloat("rate_$code", rate)
-                    }
-                }
-                currEditor.apply()
-                goldEditor.apply()
-            }
-        } catch (t: Throwable) {
-            t.printStackTrace()
-        }
     }
 }

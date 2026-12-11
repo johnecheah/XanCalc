@@ -410,6 +410,69 @@ class ExampleRobolectricTest {
     org.junit.Assert.assertNotNull(savedGoldCurr)
     assertEquals(savedGoldCurr, goldPrefs.getString("currency_$goldWidgetId", null))
   }
+
+  @Test
+  fun testHourlyWidgetUpdatePeriodAndJobScheduling() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+
+    // 1. Verify both Currency and Gold widget XMLs configure hourly (3600000 ms) updatePeriodMillis
+    val parserCurr = context.resources.getXml(R.xml.widget_currency_converter_info)
+    var currPeriod = -1
+    while (parserCurr.next() != org.xmlpull.v1.XmlPullParser.END_DOCUMENT) {
+      if (parserCurr.eventType == org.xmlpull.v1.XmlPullParser.START_TAG && parserCurr.name == "appwidget-provider") {
+        currPeriod = parserCurr.getAttributeIntValue("http://schemas.android.com/apk/res/android", "updatePeriodMillis", -1)
+      }
+    }
+    assertEquals(3_600_000, currPeriod)
+
+    val parserGold = context.resources.getXml(R.xml.widget_gold_chart_info)
+    var goldPeriod = -1
+    while (parserGold.next() != org.xmlpull.v1.XmlPullParser.END_DOCUMENT) {
+      if (parserGold.eventType == org.xmlpull.v1.XmlPullParser.START_TAG && parserGold.name == "appwidget-provider") {
+        goldPeriod = parserGold.getAttributeIntValue("http://schemas.android.com/apk/res/android", "updatePeriodMillis", -1)
+      }
+    }
+    assertEquals(3_600_000, goldPeriod)
+
+    // 2. Verify hourly JobScheduler job is scheduled with 1-hour interval and network requirement
+    com.example.widget.MarketDataSync.scheduleHourlyRefresh(context)
+    val jobScheduler = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as android.app.job.JobScheduler
+    val jobInfo = jobScheduler.getPendingJob(com.example.widget.MarketDataSync.HOURLY_JOB_ID)
+    org.junit.Assert.assertNotNull(jobInfo)
+    assertEquals(3_600_000L, jobInfo!!.intervalMillis)
+    assertEquals(android.app.job.JobInfo.NETWORK_TYPE_ANY, jobInfo.networkType)
+
+    // 3. Verify cancellation when no widgets are active
+    com.example.widget.MarketDataSync.cancelHourlyRefreshIfNoWidgets(context)
+    val cancelledJob = jobScheduler.getPendingJob(com.example.widget.MarketDataSync.HOURLY_JOB_ID)
+    org.junit.Assert.assertNull(cancelledJob)
+  }
+
+  @Test
+  fun testHourlyStalenessCheckLogic() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val currPrefs = context.getSharedPreferences(com.example.widget.MarketDataSync.CURRENCY_PREFS_NAME, Context.MODE_PRIVATE)
+    val goldPrefs = context.getSharedPreferences(com.example.widget.MarketDataSync.GOLD_PREFS_NAME, Context.MODE_PRIVATE)
+
+    val now = 1_700_000_000_000L
+    // Freshly updated 5 minutes ago -> should skip redundant auto-refresh
+    currPrefs.edit().putLong(com.example.widget.MarketDataSync.PREF_LAST_RATES_REFRESH_MS, now - 5 * 60 * 1000L).apply()
+    goldPrefs.edit()
+      .putLong(com.example.widget.MarketDataSync.PREF_LAST_RATES_REFRESH_MS, now - 5 * 60 * 1000L)
+      .putLong(com.example.widget.MarketDataSync.PREF_LAST_GOLD_REFRESH_MS, now - 5 * 60 * 1000L)
+      .apply()
+    assertEquals(false, com.example.widget.MarketDataSync.shouldAutoRefreshRates(context, now))
+    assertEquals(false, com.example.widget.MarketDataSync.shouldAutoRefreshGold(context, now))
+
+    // Updated 1 hour ago -> should trigger auto-refresh
+    currPrefs.edit().putLong(com.example.widget.MarketDataSync.PREF_LAST_RATES_REFRESH_MS, now - 60 * 60 * 1000L).apply()
+    goldPrefs.edit()
+      .putLong(com.example.widget.MarketDataSync.PREF_LAST_RATES_REFRESH_MS, now - 60 * 60 * 1000L)
+      .putLong(com.example.widget.MarketDataSync.PREF_LAST_GOLD_REFRESH_MS, now - 60 * 60 * 1000L)
+      .apply()
+    assertEquals(true, com.example.widget.MarketDataSync.shouldAutoRefreshRates(context, now))
+    assertEquals(true, com.example.widget.MarketDataSync.shouldAutoRefreshGold(context, now))
+  }
 }
 
 

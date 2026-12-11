@@ -14,6 +14,8 @@ import com.example.data.HistoryRepository
 import com.example.math.ExpressionEvaluator
 import com.example.widget.CurrencyConverterWidgetReceiver
 import com.example.widget.GoldChartWidgetReceiver
+import com.example.widget.MarketDataSync
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -81,7 +83,7 @@ class CalculatorViewModel(application: Application) : AndroidViewModel(applicati
         isRepeatFunctionActive = false
         performConversion()
         if (tab == CalculatorTab.CURRENCY || tab == CalculatorTab.GOLD) {
-            refreshCurrencyRates()
+            refreshCurrencyRates(forceGoldHistory = false)
         }
     }
 
@@ -178,10 +180,20 @@ class CalculatorViewModel(application: Application) : AndroidViewModel(applicati
     private val _currencyOutput = MutableStateFlow("0")
     val currencyOutput: StateFlow<String> = _currencyOutput.asStateFlow()
 
+    private var lastRatesRefreshMs: Long = widgetGoldPrefs.getLong(MarketDataSync.PREF_LAST_RATES_REFRESH_MS, 0L)
+    private var lastGoldHistoryFetchMs: Long = widgetGoldPrefs.getLong(MarketDataSync.PREF_LAST_GOLD_REFRESH_MS, 0L)
+
     private val _isFetchingRates = MutableStateFlow(false)
     val isFetchingRates: StateFlow<Boolean> = _isFetchingRates.asStateFlow()
 
-    private val _lastRatesUpdate = MutableStateFlow("Tap refresh to load live rates")
+    private val _lastRatesUpdate = MutableStateFlow(
+        if (lastRatesRefreshMs > 0L) {
+            val timeStr = java.text.SimpleDateFormat("HH:mm", Locale.getDefault()).format(java.util.Date(lastRatesRefreshMs))
+            "Updated $timeStr • Hourly"
+        } else {
+            "Tap refresh to load live rates"
+        }
+    )
     val lastRatesUpdate: StateFlow<String> = _lastRatesUpdate.asStateFlow()
 
     private val _goldPriceUSD = MutableStateFlow(widgetGoldPrefs.getFloat("spot_gold_usd", 134.425f).toDouble())
@@ -193,6 +205,13 @@ class CalculatorViewModel(application: Application) : AndroidViewModel(applicati
             if (spot > 0 && Math.abs(spot - _goldPriceUSD.value) > 0.001) {
                 _goldPriceUSD.value = spot
             }
+        } else if (key == MarketDataSync.PREF_LAST_RATES_REFRESH_MS) {
+            val ts = prefs.getLong(MarketDataSync.PREF_LAST_RATES_REFRESH_MS, 0L)
+            if (ts > 0L) {
+                lastRatesRefreshMs = ts
+                val timeStr = java.text.SimpleDateFormat("HH:mm", Locale.getDefault()).format(java.util.Date(ts))
+                _lastRatesUpdate.value = "Updated $timeStr • Hourly"
+            }
         } else if (key?.startsWith("rate_") == true) {
             val code = key.removePrefix("rate_")
             val r = prefs.getFloat(key, 0f).toDouble()
@@ -200,6 +219,7 @@ class CalculatorViewModel(application: Application) : AndroidViewModel(applicati
                 val current = _currencyRates.value.toMutableMap()
                 current[code] = r
                 _currencyRates.value = current
+                performCurrencyConversion()
             }
         }
     }
@@ -332,9 +352,35 @@ class CalculatorViewModel(application: Application) : AndroidViewModel(applicati
             widgetGoldPrefs.registerOnSharedPreferenceChangeListener(goldWidgetPrefsListener)
         } catch (t: Throwable) {}
 
-        // Initialize currency conversion & fetch rates
+        // Initialize currency conversion, ensure hourly widget job, & start hourly in-app refresh
         performCurrencyConversion()
-        refreshCurrencyRates()
+        MarketDataSync.scheduleHourlyRefreshIfWidgetsExist(getApplication())
+        refreshCurrencyRates(forceGoldHistory = true)
+
+        viewModelScope.launch {
+            while (true) {
+                delay(MarketDataSync.HOURLY_INTERVAL_MS)
+                refreshCurrencyRates(forceGoldHistory = true)
+            }
+        }
+    }
+
+    fun refreshIfStale() {
+        val now = System.currentTimeMillis()
+        val latestRateTs = maxOf(
+            lastRatesRefreshMs,
+            widgetGoldPrefs.getLong(MarketDataSync.PREF_LAST_RATES_REFRESH_MS, 0L)
+        )
+        val latestGoldTs = maxOf(
+            lastGoldHistoryFetchMs,
+            widgetGoldPrefs.getLong(MarketDataSync.PREF_LAST_GOLD_REFRESH_MS, 0L)
+        )
+        if ((now - latestRateTs) >= MarketDataSync.HOURLY_INTERVAL_MS ||
+            (now - latestGoldTs) >= MarketDataSync.HOURLY_INTERVAL_MS ||
+            _goldHistory.value.isEmpty()
+        ) {
+            refreshCurrencyRates(forceGoldHistory = true)
+        }
     }
 
     private fun extractLastOperation(expression: String): Pair<String, String>? {
@@ -936,35 +982,77 @@ class CalculatorViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    fun refreshCurrencyRates() {
+    fun refreshCurrencyRates(forceGoldHistory: Boolean = true) {
         if (_isFetchingRates.value) return
         _isFetchingRates.value = true
         _lastRatesUpdate.value = "Fetching live rates..."
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val url = java.net.URL("https://open.er-api.com/v6/latest/USD")
-                val connection = url.openConnection() as java.net.HttpURLConnection
-                connection.connectTimeout = 5000
-                connection.readTimeout = 5000
-                connection.requestMethod = "GET"
+                var ratesFetched = false
+                var lastHttpCode = -1
 
-                val code = connection.responseCode
-                if (code == 200) {
-                    val text = connection.inputStream.bufferedReader().use { it.readText() }
-                    val rateRegex = """"([A-Z]{3})"\s*:\s*([0-9.]+)""".toRegex()
-                    val matches = rateRegex.findAll(text)
-                    val newRates = _currencyRates.value.toMutableMap()
-                    for (match in matches) {
-                        val currencyCode = match.groupValues[1]
-                        val rate = match.groupValues[2].toDoubleOrNull()
-                        if (rate != null) {
-                            newRates[currencyCode] = rate
+                try {
+                    val url = java.net.URL("https://open.er-api.com/v6/latest/USD")
+                    val connection = url.openConnection() as java.net.HttpURLConnection
+                    connection.connectTimeout = 5000
+                    connection.readTimeout = 5000
+                    connection.requestMethod = "GET"
+
+                    lastHttpCode = connection.responseCode
+                    if (lastHttpCode == 200) {
+                        val text = connection.inputStream.bufferedReader().use { it.readText() }
+                        val rateRegex = """"([A-Z]{3})"\s*:\s*([0-9.]+)""".toRegex()
+                        val matches = rateRegex.findAll(text)
+                        val newRates = _currencyRates.value.toMutableMap()
+                        var count = 0
+                        for (match in matches) {
+                            val currencyCode = match.groupValues[1]
+                            val rate = match.groupValues[2].toDoubleOrNull()
+                            if (rate != null && rate > 0.0) {
+                                newRates[currencyCode] = rate
+                                count++
+                            }
+                        }
+                        if (count > 0) {
+                            _currencyRates.value = newRates
+                            ratesFetched = true
                         }
                     }
-                    _currencyRates.value = newRates
-                    val formatter = java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault())
-                    val timeStr = formatter.format(java.util.Date())
-                    _lastRatesUpdate.value = "Live rates updated at $timeStr"
+                } catch (_: Throwable) {}
+
+                if (!ratesFetched) {
+                    try {
+                        val url = java.net.URL("https://api.frankfurter.dev/v1/latest?base=USD")
+                        val connection = url.openConnection() as java.net.HttpURLConnection
+                        connection.connectTimeout = 5000
+                        connection.readTimeout = 5000
+                        connection.requestMethod = "GET"
+                        if (connection.responseCode == 200) {
+                            val text = connection.inputStream.bufferedReader().use { it.readText() }
+                            val json = org.json.JSONObject(text)
+                            val ratesObj = json.optJSONObject("rates")
+                            if (ratesObj != null) {
+                                val newRates = _currencyRates.value.toMutableMap()
+                                newRates["USD"] = 1.0
+                                for (currencyCode in ratesObj.keys()) {
+                                    val r = ratesObj.optDouble(currencyCode, -1.0)
+                                    if (r > 0.0) {
+                                        newRates[currencyCode] = r
+                                    }
+                                }
+                                _currencyRates.value = newRates
+                                ratesFetched = true
+                            }
+                        }
+                    } catch (_: Throwable) {}
+                }
+
+                if (ratesFetched) {
+                    val nowMs = System.currentTimeMillis()
+                    lastRatesRefreshMs = nowMs
+                    val formatter = java.text.SimpleDateFormat("HH:mm", Locale.getDefault())
+                    val timeStr = formatter.format(java.util.Date(nowMs))
+                    _lastRatesUpdate.value = "Updated $timeStr • Hourly"
 
                     // Sync rates to widgets
                     try {
@@ -973,15 +1061,21 @@ class CalculatorViewModel(application: Application) : AndroidViewModel(applicati
                         val goldPrefs = app.getSharedPreferences("xancalc_gold_widget_prefs", Context.MODE_PRIVATE)
                         val currEdit = currPrefs.edit()
                         val goldEdit = goldPrefs.edit()
-                        for ((code, r) in newRates) {
+                        for ((code, r) in _currencyRates.value) {
                             currEdit.putFloat("rate_$code", r.toFloat())
                             goldEdit.putFloat("rate_$code", r.toFloat())
                         }
+                        currEdit.putLong(MarketDataSync.PREF_LAST_RATES_REFRESH_MS, nowMs)
+                        goldEdit.putLong(MarketDataSync.PREF_LAST_RATES_REFRESH_MS, nowMs)
                         currEdit.apply()
                         goldEdit.apply()
-                    } catch (e: Throwable) {}
+                    } catch (_: Throwable) {}
                 } else {
-                    _lastRatesUpdate.value = "Failed to fetch live rates (HTTP $code)"
+                    _lastRatesUpdate.value = if (lastHttpCode > 0) {
+                        "Failed to fetch live rates (HTTP $lastHttpCode)"
+                    } else {
+                        "Offline mode - local fallback rates active"
+                    }
                 }
             } catch (e: java.net.UnknownHostException) {
                 _lastRatesUpdate.value = "Offline mode - local fallback rates active"
@@ -989,17 +1083,21 @@ class CalculatorViewModel(application: Application) : AndroidViewModel(applicati
                 _lastRatesUpdate.value = "Local fallback rates active"
             } finally {
                 fetchSpotGoldPrice()
-                fetchGoldHistory()
+                fetchGoldHistory(force = forceGoldHistory)
                 _isFetchingRates.value = false
                 performCurrencyConversion()
+                MarketDataSync.refreshAllWidgetsUI(getApplication())
             }
         }
     }
 
     // Fetches REAL historical gold prices.
-    // Tries Yahoo Finance primary and CoinGecko PAX Gold daily history fallback.
-    private fun fetchGoldHistory() {
-        if (_goldHistory.value.isNotEmpty()) return
+    // Tries Yahoo Finance primary, CoinGecko PAX Gold daily history, and Binance PAXGUSDT fallback.
+    private fun fetchGoldHistory(force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (!force && _goldHistory.value.isNotEmpty() && (now - lastGoldHistoryFetchMs) < MarketDataSync.AUTO_REFRESH_MIN_AGE_MS) {
+            return
+        }
 
         // 1. Primary: Yahoo Finance API
         try {
@@ -1024,7 +1122,7 @@ class CalculatorViewModel(application: Application) : AndroidViewModel(applicati
 
                         val recent = mutableListOf<GoldHistoryPoint>()
                         val len = timestampArray.length()
-                        val sdf = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
+                        val sdf = java.text.SimpleDateFormat("yyyy-MM-dd", Locale.US)
 
                         for (i in 0 until len) {
                             val ts = timestampArray.optLong(i, -1L)
@@ -1038,8 +1136,23 @@ class CalculatorViewModel(application: Application) : AndroidViewModel(applicati
                         }
 
                         if (recent.isNotEmpty()) {
-                            _goldHistory.value = recent.sortedBy { it.date }
-                            _goldHistoryStatus.value = "Real data loaded (${recent.size} records)"
+                            val sorted = recent.sortedBy { it.date }
+                            _goldHistory.value = sorted
+                            lastGoldHistoryFetchMs = System.currentTimeMillis()
+                            _goldHistoryStatus.value = "Real data loaded (${sorted.size} records)"
+
+                            try {
+                                val app = getApplication<Application>()
+                                val goldPrefs = app.getSharedPreferences("xancalc_gold_widget_prefs", Context.MODE_PRIVATE)
+                                val dailyGrams = sorted.takeLast(365).map {
+                                    String.format(Locale.US, "%.2f", it.priceUSDPerOz / 31.1034768)
+                                }.toMutableList()
+                                dailyGrams.add(String.format(Locale.US, "%.2f", _goldPriceUSD.value))
+                                goldPrefs.edit()
+                                    .putString("gold_history_daily_usd", dailyGrams.joinToString(","))
+                                    .putLong(MarketDataSync.PREF_LAST_GOLD_REFRESH_MS, lastGoldHistoryFetchMs)
+                                    .apply()
+                            } catch (_: Throwable) {}
                             return
                         }
                     }
@@ -1060,7 +1173,7 @@ class CalculatorViewModel(application: Application) : AndroidViewModel(applicati
                 val pricesArr = json.optJSONArray("prices")
                 if (pricesArr != null && pricesArr.length() > 0) {
                     val recent = mutableListOf<GoldHistoryPoint>()
-                    val sdf = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
+                    val sdf = java.text.SimpleDateFormat("yyyy-MM-dd", Locale.US)
                     val dailyGrams = mutableListOf<String>()
 
                     for (i in 0 until pricesArr.length()) {
@@ -1077,14 +1190,20 @@ class CalculatorViewModel(application: Application) : AndroidViewModel(applicati
                     }
 
                     if (recent.isNotEmpty()) {
-                        _goldHistory.value = recent.sortedBy { it.date }
-                        _goldHistoryStatus.value = "Real data loaded (${recent.size} records)"
+                        val sorted = recent.sortedBy { it.date }
+                        _goldHistory.value = sorted
+                        lastGoldHistoryFetchMs = System.currentTimeMillis()
+                        _goldHistoryStatus.value = "Real data loaded (${sorted.size} records)"
 
                         // Sync to widget prefs
                         try {
                             val app = getApplication<Application>()
                             val goldPrefs = app.getSharedPreferences("xancalc_gold_widget_prefs", Context.MODE_PRIVATE)
-                            goldPrefs.edit().putString("gold_history_daily_usd", dailyGrams.joinToString(",")).apply()
+                            dailyGrams.add(String.format(Locale.US, "%.2f", _goldPriceUSD.value))
+                            goldPrefs.edit()
+                                .putString("gold_history_daily_usd", dailyGrams.joinToString(","))
+                                .putLong(MarketDataSync.PREF_LAST_GOLD_REFRESH_MS, lastGoldHistoryFetchMs)
+                                .apply()
                         } catch (t: Throwable) {}
                         return
                     }
@@ -1092,36 +1211,119 @@ class CalculatorViewModel(application: Application) : AndroidViewModel(applicati
             }
         } catch (e: Throwable) {}
 
+        // 3. Fallback: Binance PAXGUSDT daily klines (365 days)
+        try {
+            val url = java.net.URL("https://api.binance.com/api/v3/klines?symbol=PAXGUSDT&interval=1d&limit=365")
+            val connection = url.openConnection() as java.net.HttpURLConnection
+            connection.connectTimeout = 5000
+            connection.readTimeout = 5000
+            connection.setRequestProperty("User-Agent", "Mozilla/5.0")
+            if (connection.responseCode == 200) {
+                val text = connection.inputStream.bufferedReader().use { it.readText() }
+                val arr = org.json.JSONArray(text)
+                if (arr.length() >= 10) {
+                    val recent = mutableListOf<GoldHistoryPoint>()
+                    val dailyGrams = mutableListOf<String>()
+                    val sdf = java.text.SimpleDateFormat("yyyy-MM-dd", Locale.US)
+                    for (i in 0 until arr.length()) {
+                        val kline = arr.optJSONArray(i)
+                        if (kline != null && kline.length() >= 5) {
+                            val ts = kline.optLong(0, -1L)
+                            val closeVal = kline.optString(4, "").toDoubleOrNull()
+                            if (ts > 0 && closeVal != null && closeVal > 1000.0) {
+                                recent.add(GoldHistoryPoint(sdf.format(java.util.Date(ts)), closeVal))
+                                dailyGrams.add(String.format(Locale.US, "%.2f", closeVal / 31.1034768))
+                            }
+                        }
+                    }
+                    if (recent.isNotEmpty()) {
+                        val sorted = recent.sortedBy { it.date }
+                        _goldHistory.value = sorted
+                        lastGoldHistoryFetchMs = System.currentTimeMillis()
+                        _goldHistoryStatus.value = "Real data loaded (${sorted.size} records)"
+                        try {
+                            val app = getApplication<Application>()
+                            val goldPrefs = app.getSharedPreferences("xancalc_gold_widget_prefs", Context.MODE_PRIVATE)
+                            dailyGrams.add(String.format(Locale.US, "%.2f", _goldPriceUSD.value))
+                            goldPrefs.edit()
+                                .putString("gold_history_daily_usd", dailyGrams.joinToString(","))
+                                .putLong(MarketDataSync.PREF_LAST_GOLD_REFRESH_MS, lastGoldHistoryFetchMs)
+                                .apply()
+                        } catch (_: Throwable) {}
+                        return
+                    }
+                }
+            }
+        } catch (_: Throwable) {}
+
         _goldHistoryStatus.value = "Live spot active"
     }
 
     private fun fetchSpotGoldPrice() {
         var spotPriceUsd: Double? = null
 
-        // Primary: Yahoo Finance API (COMEX GC=F Spot Gold Futures - benchmark)
+        // Primary: Binance PAXGUSDT (24/7 live physical gold benchmark)
         try {
-            val url = java.net.URL("https://query1.finance.yahoo.com/v8/finance/chart/GC=F?range=1d&interval=1d")
+            val url = java.net.URL("https://api.binance.com/api/v3/ticker/price?symbol=PAXGUSDT")
             val connection = url.openConnection() as java.net.HttpURLConnection
-            connection.connectTimeout = 6000
-            connection.readTimeout = 6000
+            connection.connectTimeout = 4000
+            connection.readTimeout = 4000
             connection.setRequestProperty("User-Agent", "Mozilla/5.0")
             if (connection.responseCode == 200) {
                 val text = connection.inputStream.bufferedReader().use { it.readText() }
                 val json = org.json.JSONObject(text)
-                val chart = json.optJSONObject("chart")
-                val result = chart?.optJSONArray("result")
-                if (result != null && result.length() > 0) {
-                    val firstResult = result.optJSONObject(0)
-                    val meta = firstResult?.optJSONObject("meta")
-                    val regularMarketPrice = meta?.optDouble("regularMarketPrice", -1.0) ?: -1.0
-                    if (regularMarketPrice > 1000.0) {  // per oz
-                        spotPriceUsd = regularMarketPrice / 31.1034768
-                    }
+                val priceOz = json.optDouble("price", -1.0)
+                if (priceOz > 1000.0) {
+                    spotPriceUsd = priceOz / 31.1034768
                 }
             }
-        } catch (e: Throwable) {}
+        } catch (_: Throwable) {}
 
-        // Fallback: CoinGecko Pax Gold
+        // Fallback 1: gold-api.com (Pure spot XAU/USD benchmark)
+        if (spotPriceUsd == null) {
+            try {
+                val url = java.net.URL("https://api.gold-api.com/price/XAU")
+                val connection = url.openConnection() as java.net.HttpURLConnection
+                connection.connectTimeout = 4000
+                connection.readTimeout = 4000
+                connection.setRequestProperty("User-Agent", "Mozilla/5.0")
+                if (connection.responseCode == 200) {
+                    val text = connection.inputStream.bufferedReader().use { it.readText() }
+                    val json = org.json.JSONObject(text)
+                    val priceOz = json.optDouble("price", -1.0)
+                    if (priceOz > 1000.0) {
+                        spotPriceUsd = priceOz / 31.1034768
+                    }
+                }
+            } catch (_: Throwable) {}
+        }
+
+        // Fallback 2: Yahoo Finance API (COMEX GC=F Spot Gold Futures)
+        if (spotPriceUsd == null) {
+            try {
+                val url = java.net.URL("https://query1.finance.yahoo.com/v8/finance/chart/GC=F?range=1d&interval=1d")
+                val connection = url.openConnection() as java.net.HttpURLConnection
+                connection.connectTimeout = 6000
+                connection.readTimeout = 6000
+                connection.setRequestProperty("User-Agent", "Mozilla/5.0")
+                if (connection.responseCode == 200) {
+                    val text = connection.inputStream.bufferedReader().use { it.readText() }
+                    val json = org.json.JSONObject(text)
+                    val chart = json.optJSONObject("chart")
+                    val result = chart?.optJSONArray("result")
+                    if (result != null && result.length() > 0) {
+                        val firstResult = result.optJSONObject(0)
+                        val meta = firstResult?.optJSONObject("meta")
+                        val regularMarketPrice = meta?.optDouble("regularMarketPrice", -1.0) ?: -1.0
+                        if (regularMarketPrice > 1000.0) {  // per oz
+                            spotPriceUsd = regularMarketPrice / 31.1034768
+                        }
+                    }
+                }
+            } catch (e: Throwable) {}
+        }
+
+        // Fallback 3: CoinGecko Pax Gold
         if (spotPriceUsd == null) {
             try {
                 val url = java.net.URL("https://api.coingecko.com/api/v3/simple/price?ids=pax-gold&vs_currencies=usd")
@@ -1143,22 +1345,23 @@ class CalculatorViewModel(application: Application) : AndroidViewModel(applicati
 
         if (spotPriceUsd != null) {
             _goldPriceUSD.value = spotPriceUsd
-            saveGoldSpotToWidgets(spotPriceUsd)
+            lastGoldHistoryFetchMs = System.currentTimeMillis()
+            saveGoldSpotToWidgets(spotPriceUsd, updateTimestamp = true)
         } else {
-            saveGoldSpotToWidgets(_goldPriceUSD.value)
+            saveGoldSpotToWidgets(_goldPriceUSD.value, updateTimestamp = false)
         }
     }
 
-    private fun saveGoldSpotToWidgets(perGram: Double) {
+    private fun saveGoldSpotToWidgets(perGram: Double, updateTimestamp: Boolean = false) {
         try {
             val app = getApplication<Application>()
             val goldPrefs = app.getSharedPreferences("xancalc_gold_widget_prefs", Context.MODE_PRIVATE)
-            goldPrefs.edit().putFloat("spot_gold_usd", perGram.toFloat()).apply()
-            val mgr = AppWidgetManager.getInstance(app)
-            val ids = mgr.getAppWidgetIds(ComponentName(app, GoldChartWidgetReceiver::class.java))
-            for (id in ids) {
-                GoldChartWidgetReceiver.updateWidget(app, mgr, id)
+            val editor = goldPrefs.edit().putFloat("spot_gold_usd", perGram.toFloat())
+            if (updateTimestamp) {
+                editor.putLong(MarketDataSync.PREF_LAST_GOLD_REFRESH_MS, System.currentTimeMillis())
             }
+            editor.apply()
+            MarketDataSync.refreshAllWidgetsUI(app)
         } catch (e: Throwable) {}
     }
 

@@ -3787,26 +3787,51 @@ fun GoldPriceScreen(
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             val isHistoricalSelection = selectedChartIndex != null && activePoint.dateLabel != "Live"
+                            val hasDailyBaseline = historicalData30Days.size >= 2
+                            val prevCloseUsd = if (hasDailyBaseline) {
+                                historicalData30Days[historicalData30Days.size - 2].priceInUSD
+                            } else {
+                                spotGoldUSDPerGram
+                            }
+                            val dayDiffUsd = spotGoldUSDPerGram - prevCloseUsd
+                            val dayDiffCurr = dayDiffUsd * selectedRate
+                            val dayDiffPct = if (prevCloseUsd > 0.0) (dayDiffUsd / prevCloseUsd) * 100.0 else 0.0
+                            val isUp = dayDiffUsd >= 0.0
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
                                 Icon(
-                                    imageVector = if (isHistoricalSelection) Icons.Default.History else Icons.Default.TrendingUp,
-                                    contentDescription = if (isHistoricalSelection) "Historical view" else "Upward trend",
-                                    tint = if (isHistoricalSelection) Color(0xFF5AB2FF) else Color(0xFF06D6A0),
+                                    imageVector = when {
+                                        isHistoricalSelection -> Icons.Default.History
+                                        isUp -> Icons.Default.TrendingUp
+                                        else -> Icons.Default.TrendingDown
+                                    },
+                                    contentDescription = if (isHistoricalSelection) "Historical view" else if (isUp) "Upward trend" else "Downward trend",
+                                    tint = when {
+                                        isHistoricalSelection -> Color(0xFF5AB2FF)
+                                        isUp -> Color(0xFF06D6A0)
+                                        else -> Color(0xFFFF5A5F)
+                                    },
                                     modifier = Modifier.size(16.dp)
                                 )
                                 val selectionPrefix = "Selected day"
                                 Text(
                                     text = if (isHistoricalSelection) {
                                         if (activePoint.fullDateLabel == "Live") "Selected: Live" else "$selectionPrefix: ${activePoint.fullDateLabel}"
+                                    } else if (hasDailyBaseline) {
+                                        val sign = if (isUp) "+" else "-"
+                                        "$sign$selectedSymbol${String.format(Locale.US, "%.2f", kotlin.math.abs(dayDiffCurr))} ($sign${String.format(Locale.US, "%.2f", kotlin.math.abs(dayDiffPct))}%) Today"
                                     } else {
-                                        "+$selectedSymbol${String.format(Locale.US, "%.2f", 1.12 * selectedRate)} (+1.45%) Today"
+                                        "Live Hourly Spot"
                                     },
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = if (isHistoricalSelection) Color(0xFF5AB2FF) else Color(0xFF06D6A0)
+                                    color = when {
+                                        isHistoricalSelection -> Color(0xFF5AB2FF)
+                                        isUp -> Color(0xFF06D6A0)
+                                        else -> Color(0xFFFF5A5F)
+                                    }
                                 )
                             }
                             
